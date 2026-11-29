@@ -52,7 +52,7 @@ public class EspnOfferSynchronizer : IOfferSynchronizer
 
             bool anyNetworkFailure = false;
 
-            foreach (var league in _options.Leagues)
+            var fetchTasks = _options.Leagues.Select(async league =>
             {
                 try
                 {
@@ -61,10 +61,7 @@ public class EspnOfferSynchronizer : IOfferSynchronizer
                         league.DisplayName,
                         cancellationToken);
 
-                    foreach (var snapshot in snapshots.Take(12))
-                    {
-                        await UpsertEventSnapshotAsync(snapshot, cancellationToken);
-                    }
+                    return (League: league, Snapshots: snapshots.Take(12).ToList(), NetworkFailed: false);
                 }
                 catch (HttpRequestException ex) when (ex.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.NotFound)
                 {
@@ -72,14 +69,30 @@ public class EspnOfferSynchronizer : IOfferSynchronizer
                         "ESPN league {LeagueSlug} returned {StatusCode} (skipping league).",
                         league.Slug,
                         ex.StatusCode);
+                    return (League: league, Snapshots: new List<ExternalMatchSnapshot>(), NetworkFailed: false);
                 }
                 catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
                 {
-                    anyNetworkFailure = true;
                     _logger.LogWarning(
                         "ESPN API unreachable for league {LeagueSlug} ({Reason}). Applying safety suspension for Live events (PU-13 / 1a).",
                         league.Slug,
                         ex.Message);
+                    return (League: league, Snapshots: new List<ExternalMatchSnapshot>(), NetworkFailed: true);
+                }
+            });
+
+            var leagueResults = await Task.WhenAll(fetchTasks);
+
+            foreach (var result in leagueResults)
+            {
+                if (result.NetworkFailed)
+                {
+                    anyNetworkFailure = true;
+                }
+
+                foreach (var snapshot in result.Snapshots)
+                {
+                    await UpsertEventSnapshotAsync(snapshot, cancellationToken);
                 }
             }
 

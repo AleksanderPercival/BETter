@@ -29,10 +29,8 @@ public static class PrototypeEndpoints
         bool? refresh,
         IOfferSynchronizer offerSynchronizer,
         ISportEventRepository sportEventRepository,
-        BetterDbContext dbContext,
         CancellationToken cancellationToken)
     {
-        await dbContext.Database.EnsureCreatedAsync(cancellationToken);
         await offerSynchronizer.EnsureOfferReadyAsync(forceRefresh: refresh == true, cancellationToken);
 
         var events = await sportEventRepository.GetActiveEventsAsync(cancellationToken);
@@ -44,10 +42,8 @@ public static class PrototypeEndpoints
     private static async Task<IResult> GetWalletAsync(
         Guid? userId,
         WalletRepository walletRepository,
-        BetterDbContext dbContext,
         CancellationToken cancellationToken)
     {
-        await dbContext.Database.EnsureCreatedAsync(cancellationToken);
         var snapshot = await walletRepository.GetSnapshotAsync(userId ?? WalletRepository.DemoUserId, cancellationToken);
 
         return Results.Ok(new WalletBalanceResponse(
@@ -61,12 +57,10 @@ public static class PrototypeEndpoints
     private static async Task<IResult> DepositAsync(
         DepositRequest request,
         WalletRepository walletRepository,
-        BetterDbContext dbContext,
         CancellationToken cancellationToken)
     {
         try
         {
-            await dbContext.Database.EnsureCreatedAsync(cancellationToken);
             var effectiveUserId = request.UserId ?? WalletRepository.DemoUserId;
             var snapshot = await walletRepository.DepositAsync(effectiveUserId, request.Amount, cancellationToken);
 
@@ -92,13 +86,10 @@ public static class PrototypeEndpoints
         ISportEventRepository sportEventRepository,
         ICouponCalculator couponCalculator,
         IAntiCorrelationValidator antiCorrelationValidator,
-        BetterDbContext dbContext,
         CancellationToken cancellationToken)
     {
         try
         {
-            await dbContext.Database.EnsureCreatedAsync(cancellationToken);
-
             if (request.Items is null || request.Items.Count == 0)
             {
                 return Results.BadRequest(new { error = "At least one selection is required to calculate a bet slip." });
@@ -209,7 +200,6 @@ public static class PrototypeEndpoints
 
         try
         {
-            await dbContext.Database.EnsureCreatedAsync(cancellationToken);
             var effectiveUserId = request.UserId ?? WalletRepository.DemoUserId;
             var grossStake = request.EffectiveGrossStake;
 
@@ -329,10 +319,8 @@ public static class PrototypeEndpoints
     private static async Task<IResult> GetUserSlipsAsync(
         Guid? userId,
         IBetSlipRepository betSlipRepository,
-        BetterDbContext dbContext,
         CancellationToken cancellationToken)
     {
-        await dbContext.Database.EnsureCreatedAsync(cancellationToken);
         var slips = await betSlipRepository.GetByUserIdAsync(userId ?? WalletRepository.DemoUserId, cancellationToken);
         return Results.Ok(slips);
     }

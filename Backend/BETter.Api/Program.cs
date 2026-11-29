@@ -4,6 +4,7 @@ using BETter.Infrastructure;
 using BETter.Infrastructure.External.Espn;
 using BETter.Infrastructure.Persistence;
 using BETter.Infrastructure.Repositories;
+using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -28,19 +29,23 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
-// Inicjalizacja schematu bazy danych, konta demo i pierwszej synchronizacji oferty ESPN przy starcie
+// Inicjalizacja schematu bazy danych (migracje Code-First dla PostgreSQL, EnsureCreated dla InMemory) i konta demo
 using (var scope = app.Services.CreateScope())
 {
     try
     {
         var dbContext = scope.ServiceProvider.GetRequiredService<BetterDbContext>();
-        await dbContext.Database.EnsureCreatedAsync();
+        if (dbContext.Database.IsRelational())
+        {
+            await dbContext.Database.MigrateAsync();
+        }
+        else
+        {
+            await dbContext.Database.EnsureCreatedAsync();
+        }
 
         var walletRepository = scope.ServiceProvider.GetRequiredService<WalletRepository>();
         await walletRepository.GetOrCreateByUserIdAsync(WalletRepository.DemoUserId);
-
-        var offerSynchronizer = scope.ServiceProvider.GetRequiredService<IOfferSynchronizer>();
-        await offerSynchronizer.EnsureOfferReadyAsync();
     }
     catch (Exception ex)
     {
@@ -49,6 +54,28 @@ using (var scope = app.Services.CreateScope())
             "Database startup initialization skipped (verify PostgreSQL container via 'docker compose -f Backend/docker-compose.yml up -d').");
     }
 }
+
+// Nieblokujące wstępne dociągnięcie oferty z ESPN API w tle po otwarciu portu HTTP
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    _ = Task.Run(async () =>
+    {
+        try
+        {
+            using var scope = app.Services.CreateScope();
+            var offerSynchronizer = scope.ServiceProvider.GetRequiredService<IOfferSynchronizer>();
+            await offerSynchronizer.EnsureOfferReadyAsync(cancellationToken: app.Lifetime.ApplicationStopping);
+        }
+        catch (OperationCanceledException)
+        {
+            // Normalne zatrzymanie aplikacji
+        }
+        catch (Exception ex)
+        {
+            app.Logger.LogWarning(ex, "Background ESPN offer warm-up failed.");
+        }
+    });
+});
 
 app.UseCors("FrontendDev");
 

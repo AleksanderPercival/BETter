@@ -98,15 +98,29 @@ public class SportEventRepository : ISportEventRepository
 
             foreach (var market in sportEvent.Markets)
             {
-                _dbContext.Entry(market).State = existingMarketIds.Contains(market.Id)
-                    ? EntityState.Modified
-                    : EntityState.Added;
+                var marketEntry = _dbContext.Entry(market);
+                if (!existingMarketIds.Contains(market.Id))
+                {
+                    marketEntry.State = EntityState.Added;
+                }
+                else if (marketEntry.State == EntityState.Detached)
+                {
+                    _dbContext.Markets.Attach(market);
+                    marketEntry.State = EntityState.Modified;
+                }
 
                 foreach (var selection in market.Selections)
                 {
-                    _dbContext.Entry(selection).State = existingSelectionIds.Contains(selection.Id)
-                        ? EntityState.Modified
-                        : EntityState.Added;
+                    var selectionEntry = _dbContext.Entry(selection);
+                    if (!existingSelectionIds.Contains(selection.Id))
+                    {
+                        selectionEntry.State = EntityState.Added;
+                    }
+                    else if (selectionEntry.State == EntityState.Detached)
+                    {
+                        _dbContext.Selections.Attach(selection);
+                        selectionEntry.State = EntityState.Modified;
+                    }
                 }
             }
         }
