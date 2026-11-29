@@ -168,6 +168,13 @@ export function App() {
 
   const [slipItems, setSlipItems] = useState<BetSlipItem[]>([]);
   const [grossStakeInput, setGrossStakeInput] = useState<string>('50');
+  const [serverCalc, setServerCalc] = useState<{
+    netStake: number;
+    totalOdds: number;
+    potentialPayout: number;
+    isWithinLimits: boolean;
+    validationError: string | null;
+  } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
@@ -175,14 +182,37 @@ export function App() {
   } | null>(null);
 
   useEffect(() => {
-    const loadEvents = async () => {
+    const loadInitialData = async () => {
       try {
-        const response = await fetch('/api/events');
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
+        const [eventsResponse, walletResponse] = await Promise.all([
+          fetch('/api/events'),
+          fetch('/api/wallet'),
+        ]);
+
+        if (!eventsResponse.ok) {
+          throw new Error(`HTTP ${eventsResponse.status}`);
         }
-        const data: SportEvent[] = await response.json();
-        setEvents(data);
+
+        const eventsData: SportEvent[] = await eventsResponse.json();
+        setEvents(eventsData);
+
+        if (walletResponse.ok) {
+          const walletData = await walletResponse.json();
+          if (typeof walletData.availableBalance === 'number') {
+            setWallet({
+              availableBalance: walletData.availableBalance,
+              frozenBalance:
+                typeof walletData.frozenBalance === 'number'
+                  ? walletData.frozenBalance
+                  : 0,
+              bonusBalance:
+                typeof walletData.bonusBalance === 'number'
+                  ? walletData.bonusBalance
+                  : 0,
+            });
+          }
+        }
+
         setIsBackendConnected(true);
       } catch {
         setEvents(FALLBACK_EVENTS);
@@ -192,7 +222,7 @@ export function App() {
       }
     };
 
-    loadEvents();
+    loadInitialData();
   }, []);
 
   const leagues = ['Wszystkie', ...Array.from(new Set(events.map((e) => e.league)))];
@@ -260,15 +290,90 @@ export function App() {
 
   const slipType: SlipType = slipItems.length > 1 ? 'AKO' : 'SOLO';
   const grossStake = parseFloat(grossStakeInput) || 0;
-  const netStake = Number((grossStake * TAX_MULTIPLIER).toFixed(2));
-  const totalOdds =
+  const localNetStake = Number((grossStake * TAX_MULTIPLIER).toFixed(2));
+  const localTotalOdds =
     slipItems.length > 0
-      ? Number(slipItems.reduce((acc, item) => acc * item.odds, 1).toFixed(2))
+      ? Number(slipItems.reduce((acc, item) => acc * item.odds, 1).toFixed(4))
       : 0;
-  const potentialWin =
-    slipItems.length > 0 ? Number((netStake * totalOdds).toFixed(2)) : 0;
+  const localPotentialWin =
+    slipItems.length > 0
+      ? Number((localNetStake * localTotalOdds).toFixed(2))
+      : 0;
+
+  useEffect(() => {
+    if (!isBackendConnected || slipItems.length === 0 || grossStake <= 0) {
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch('/api/slips/calculate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            stake: grossStake,
+            items: slipItems.map((item) => ({
+              sportEventId: item.sportEventId,
+              marketId: item.marketId,
+              selectionId: item.selectionId,
+              odds: item.odds,
+            })),
+          }),
+        });
+
+        if (response.ok) {
+          const calc = await response.json();
+          setServerCalc({
+            netStake: calc.netStake,
+            totalOdds: calc.totalOdds,
+            potentialPayout: calc.potentialPayout,
+            isWithinLimits: Boolean(calc.isWithinLimits),
+            validationError: calc.validationError ?? null,
+          });
+        } else {
+          setServerCalc(null);
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setServerCalc(null);
+        }
+      }
+    }, 150);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isBackendConnected, slipItems, grossStake]);
+
+  const activeServerCalc =
+    isBackendConnected && slipItems.length > 0 && grossStake > 0
+      ? serverCalc
+      : null;
+
+  const netStake = activeServerCalc ? activeServerCalc.netStake : localNetStake;
+  const totalOdds = activeServerCalc ? activeServerCalc.totalOdds : localTotalOdds;
+  const potentialWin = activeServerCalc
+    ? activeServerCalc.potentialPayout
+    : localPotentialWin;
 
   const handleQuickDeposit = async (amount: number) => {
+    setFeedback(null);
+
+    if (!isBackendConnected) {
+      setWallet((prev) => ({
+        ...prev,
+        availableBalance: Number((prev.availableBalance + amount).toFixed(2)),
+      }));
+      setFeedback({
+        type: 'success',
+        text: `Doładowano saldo dostępne o +${amount.toFixed(2)} PLN (tryb mock).`,
+      });
+      return;
+    }
+
     try {
       const response = await fetch('/api/wallet/deposit', {
         method: 'POST',
@@ -276,21 +381,42 @@ export function App() {
         body: JSON.stringify({ amount }),
       });
 
-      if (response.ok) {
-        const updated = await response.json();
-        if (typeof updated.availableBalance === 'number') {
-          setWallet((prev) => ({ ...prev, ...updated }));
-          return;
-        }
-      }
-    } catch {
-      // Fallback dla trybu offline
-    }
+      const payload = await response.json().catch(() => null);
 
-    setWallet((prev) => ({
-      ...prev,
-      availableBalance: Number((prev.availableBalance + amount).toFixed(2)),
-    }));
+      if (!response.ok) {
+        setFeedback({
+          type: 'error',
+          text:
+            payload?.error ??
+            `Nie udało się zrealizować depozytu (HTTP ${response.status}).`,
+        });
+        return;
+      }
+
+      if (payload && typeof payload.availableBalance === 'number') {
+        setWallet({
+          availableBalance: payload.availableBalance,
+          frozenBalance:
+            typeof payload.frozenBalance === 'number'
+              ? payload.frozenBalance
+              : wallet.frozenBalance,
+          bonusBalance:
+            typeof payload.bonusBalance === 'number'
+              ? payload.bonusBalance
+              : wallet.bonusBalance,
+        });
+      }
+
+      setFeedback({
+        type: 'success',
+        text: `Doładowano saldo dostępne o +${amount.toFixed(2)} PLN.`,
+      });
+    } catch {
+      setFeedback({
+        type: 'error',
+        text: 'Brak połączenia z serwerem BETter.Api podczas depozytu.',
+      });
+    }
   };
 
   const handlePlaceBet = async () => {
@@ -308,6 +434,20 @@ export function App() {
       setFeedback({
         type: 'error',
         text: 'Niewystarczające środki na Saldzie dostępnym (PU-09 / 5a).',
+      });
+      return;
+    }
+
+    if (!isBackendConnected) {
+      setWallet((prev) => ({
+        ...prev,
+        availableBalance: Number((prev.availableBalance - grossStake).toFixed(2)),
+        frozenBalance: Number((prev.frozenBalance + grossStake).toFixed(2)),
+      }));
+      setSlipItems([]);
+      setFeedback({
+        type: 'success',
+        text: `Kupon ${slipType} przyjęty (tryb mock). Zamrożono ${grossStake.toFixed(2)} PLN.`,
       });
       return;
     }
@@ -332,45 +472,43 @@ export function App() {
         body: JSON.stringify(requestPayload),
       });
 
-      if (response.ok) {
-        const data = await response.json();
-        setWallet((prev) => ({
-          availableBalance:
-            typeof data.availableBalance === 'number'
-              ? data.availableBalance
-              : Number((prev.availableBalance - grossStake).toFixed(2)),
-          frozenBalance:
-            typeof data.frozenBalance === 'number'
-              ? data.frozenBalance
-              : Number((prev.frozenBalance + grossStake).toFixed(2)),
-          bonusBalance:
-            typeof data.bonusBalance === 'number'
-              ? data.bonusBalance
-              : prev.bonusBalance,
-        }));
-      } else {
-        setWallet((prev) => ({
-          ...prev,
-          availableBalance: Number((prev.availableBalance - grossStake).toFixed(2)),
-          frozenBalance: Number((prev.frozenBalance + grossStake).toFixed(2)),
-        }));
+      const data = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        setFeedback({
+          type: 'error',
+          text:
+            data?.error ??
+            `Odrzucono kupon przez serwer (HTTP ${response.status}).`,
+        });
+        return;
       }
 
+      setWallet((prev) => ({
+        availableBalance:
+          typeof data?.availableBalance === 'number'
+            ? data.availableBalance
+            : prev.availableBalance,
+        frozenBalance:
+          typeof data?.frozenBalance === 'number'
+            ? data.frozenBalance
+            : prev.frozenBalance,
+        bonusBalance:
+          typeof data?.bonusBalance === 'number'
+            ? data.bonusBalance
+            : prev.bonusBalance,
+      }));
+
       setSlipItems([]);
+      setServerCalc(null);
       setFeedback({
         type: 'success',
-        text: `Kupon ${slipType} przyjęty (status: OPEN). Zamrożono ${grossStake.toFixed(2)} PLN.`,
+        text: `Kupon ${slipType} przyjęty (status: ${data?.status ?? 'OPEN'}). Zamrożono ${grossStake.toFixed(2)} PLN.`,
       });
     } catch {
-      setWallet((prev) => ({
-        ...prev,
-        availableBalance: Number((prev.availableBalance - grossStake).toFixed(2)),
-        frozenBalance: Number((prev.frozenBalance + grossStake).toFixed(2)),
-      }));
-      setSlipItems([]);
       setFeedback({
-        type: 'success',
-        text: `Kupon ${slipType} przyjęty (tryb mock). Zamrożono ${grossStake.toFixed(2)} PLN.`,
+        type: 'error',
+        text: 'Błąd połączenia z serwerem BETter.Api. Zakład nie został zawarty.',
       });
     } finally {
       setIsSubmitting(false);
@@ -693,7 +831,7 @@ export function App() {
               </label>
               <input
                 type="number"
-                min="1"
+                min="2"
                 step="1"
                 value={grossStakeInput}
                 onChange={(e) => setGrossStakeInput(e.target.value)}
@@ -715,6 +853,15 @@ export function App() {
               </span>
             </div>
 
+            {activeServerCalc &&
+              !activeServerCalc.isWithinLimits &&
+              activeServerCalc.validationError && (
+                <div className="p-2.5 rounded-lg text-xs flex items-start gap-2 border bg-amber-950/70 text-amber-200 border-amber-500/50">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+                  <span>{activeServerCalc.validationError}</span>
+                </div>
+              )}
+
             {feedback && (
               <div
                 className={`p-2.5 rounded-lg text-xs flex items-start gap-2 border ${
@@ -734,7 +881,11 @@ export function App() {
 
             <button
               onClick={handlePlaceBet}
-              disabled={isSubmitting || slipItems.length === 0}
+              disabled={
+                isSubmitting ||
+                slipItems.length === 0 ||
+                Boolean(activeServerCalc && !activeServerCalc.isWithinLimits)
+              }
               className="w-full py-2.5 px-4 rounded-lg font-bold text-sm bg-royal hover:bg-royal-hover disabled:bg-surface disabled:text-mist/30 disabled:border-dusk-plum/40 text-white border border-royal-border transition cursor-pointer disabled:cursor-not-allowed shadow-md shadow-black/60"
             >
               {isSubmitting ? 'Przetwarzanie Hold...' : 'Postaw zakład'}
