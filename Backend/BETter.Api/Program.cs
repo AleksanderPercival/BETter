@@ -1,13 +1,19 @@
+using BETter.Api.Endpoints;
 using BETter.Domain.Services;
+using BETter.Infrastructure;
+using BETter.Infrastructure.External.Espn;
+using BETter.Infrastructure.Persistence;
+using BETter.Infrastructure.Repositories;
+using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Inside (Domain & Wallet) services
+// Inside (Domain) services
 builder.Services.AddSingleton<ICouponCalculator>(_ => new CouponCalculator());
 builder.Services.AddSingleton<IAntiCorrelationValidator, AntiCorrelationValidator>();
 
-// TODO (BETter.Wallet): register WalletService implementing IWalletPort
-// TODO (BETter.Infrastructure): register BetterDbContext (PostgreSQL) & repository adapters
+// Outside (Infrastructure): PostgreSQL (BetterDbContext), Repositories, IWalletPort adapter & ESPN HttpClient
+builder.Services.AddBetterInfrastructure(builder.Configuration);
 
 builder.Services.AddCors(options =>
 {
@@ -23,6 +29,54 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+// Inicjalizacja schematu bazy danych (migracje Code-First dla PostgreSQL, EnsureCreated dla InMemory) i konta demo
+using (var scope = app.Services.CreateScope())
+{
+    try
+    {
+        var dbContext = scope.ServiceProvider.GetRequiredService<BetterDbContext>();
+        if (dbContext.Database.IsRelational())
+        {
+            await dbContext.Database.MigrateAsync();
+        }
+        else
+        {
+            await dbContext.Database.EnsureCreatedAsync();
+        }
+
+        var walletRepository = scope.ServiceProvider.GetRequiredService<WalletRepository>();
+        await walletRepository.GetOrCreateByUserIdAsync(WalletRepository.DemoUserId);
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogWarning(
+            ex,
+            "Database startup initialization skipped (verify PostgreSQL container via 'docker compose -f Backend/docker-compose.yml up -d').");
+    }
+}
+
+// Nieblokujące wstępne dociągnięcie oferty z ESPN API w tle po otwarciu portu HTTP
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    _ = Task.Run(async () =>
+    {
+        try
+        {
+            using var scope = app.Services.CreateScope();
+            var offerSynchronizer = scope.ServiceProvider.GetRequiredService<IOfferSynchronizer>();
+            await offerSynchronizer.EnsureOfferReadyAsync(cancellationToken: app.Lifetime.ApplicationStopping);
+        }
+        catch (OperationCanceledException)
+        {
+            // Normalne zatrzymanie aplikacji
+        }
+        catch (Exception ex)
+        {
+            app.Logger.LogWarning(ex, "Background ESPN offer warm-up failed.");
+        }
+    });
+});
+
 app.UseCors("FrontendDev");
 
 app.MapGet("/api/health", () => Results.Ok(new
@@ -32,10 +86,6 @@ app.MapGet("/api/health", () => Results.Ok(new
     timestampUtc = DateTimeOffset.UtcNow
 }));
 
-// TODO (Etap 3 - Walking Skeleton):
-// GET  /api/events
-// POST /api/wallet/deposit
-// POST /api/slips/calculate
-// POST /api/slips/place
+app.MapPrototypeEndpoints();
 
 app.Run();
