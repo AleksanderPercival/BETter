@@ -40,17 +40,20 @@ rectangle "System BETter - Backend (.NET 10 Modularny Monolit)" {
         }
 
         package "Projekt: BETter.Wallet (Wallet Core)" #FEF9C3 {
+            interface "IWalletService" as IWalletService <<Inbound Port>>
             component "WalletService\n(HoldStake, SettleWin, SettleLoss,\nRefundVoid, CashOut, Deposit, Withdraw)" as WalletService <<Domain Service>>
             component "Encje Portfela\nUser, Wallet (Available/Frozen/Bonus),\nLedgerEntry, BettingLimits" as WalletEntities <<Domain Model>>
 
             interface "IWalletRepository" as IWalletRepo <<Outbound Port>>
+            interface "IPaymentGatewayPort" as IPaymentGateway <<Outbound Port>>
         }
     }
 
     package "Warstwa Zewnętrzna (Outside - Driven / Secondary Adapters)\nProjekt: BETter.Infrastructure" #FAF5FF {
         component "SportEventRepository" as SportEventRepo <<Driven Adapter>>
         component "BetSlipRepository" as BetSlipRepo <<Driven Adapter>>
-        component "WalletRepository &\nWalletPortAdapter" as WalletRepoAdapter <<Driven Adapter>>
+        component "WalletRepository" as WalletRepoAdapter <<Driven Adapter>>
+        component "SimulatedPaymentGatewayAdapter" as PaymentAdapter <<Driven Adapter>>
         component "BetterDbContext\n(EF Core + Npgsql)\nTransakcje ACID & Concurrency (Version)" as DbContext <<ORM Persistence>>
         component "EspnOfferSynchronizer &\nEspnApiClient (HttpClient)" as EspnAdapter <<Driven Adapter>>
     }
@@ -73,7 +76,7 @@ MinimalApi --> IAntiCorr : waliduje korelację AKO (PU-08)
 MinimalApi --> ISportEventRepo : pobiera ofertę i weryfikuje kursy
 MinimalApi --> IBetSlipRepo : zapisuje kupon OPEN (PU-09)
 MinimalApi --> IWalletPort : blokuje stawkę Hold (PU-05 / PU-09)
-MinimalApi --> WalletRepoAdapter : operacja Deposit (PU-03)
+MinimalApi --> IWalletService : operacje Deposit / Withdraw (PU-03)
 CompositionRoot ..> DbContext : koordynuje transakcję ACID
 
 ' Realizacje wewnątrz BETter.Domain
@@ -83,15 +86,17 @@ CouponCalc --> DomainAggregates
 AntiCorr --> DomainAggregates
 
 ' Powiązania BETter.Wallet <-> BETter.Domain (Odwrócenie zależności)
-WalletService .up.|> IWalletPort
+IWalletService -up-|> IWalletPort
+WalletService .up.|> IWalletService
 WalletService --> WalletEntities
 WalletService --> IWalletRepo
+WalletService --> IPaymentGateway
 
 ' Driven Adapters (BETter.Infrastructure) realizują Porty Wyjściowe (Odwrócenie zależności - DIP)
 SportEventRepo .up.|> ISportEventRepo
 BetSlipRepo .up.|> IBetSlipRepo
 WalletRepoAdapter .up.|> IWalletRepo
-WalletRepoAdapter .up.|> IWalletPort : adapter przejściowy\n(Walking Skeleton)
+PaymentAdapter .up.|> IPaymentGateway
 
 ' Wewnętrzne powiązania w BETter.Infrastructure
 SportEventRepo --> DbContext
@@ -102,7 +107,7 @@ EspnAdapter --> ISportEventRepo : synchronizuje mecze i kursy 1X2
 ' Komunikacja ze światem zewnętrznym
 DbContext --> PostgresDb : TCP/IP :5432 (Npgsql)\nnumeric(18,2) / numeric(18,4)
 EspnAdapter --> EspnApi : HTTPS GET JSON\n(Scoreboard API)
-WalletRepoAdapter ..> PaymentGateway : autoryzacja wpłat/wypłat
+PaymentAdapter ..> PaymentGateway : autoryzacja wpłat/wypłat
 
 note bottom of DomainAggregates
   **Zasada Architektury Heksagonalnej (WNF-03):**
