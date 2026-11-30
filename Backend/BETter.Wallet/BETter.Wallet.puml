@@ -1,0 +1,143 @@
+@startuml BETter_Wallet_ClassDiagram
+title BETter - Diagram Klas Modułu BETter.Wallet (Etap 3)
+
+skinparam classAttributeIconSize 0
+skinparam shadowing false
+skinparam linetype ortho
+
+package "BETter.Wallet.Enums" {
+    enum TransactionType {
+        Deposit = 1
+        Withdrawal = 2
+        Hold = 3
+        Payout = 4
+        RefundVoid = 5
+        Cashout = 6
+        SettleLoss = 7
+    }
+}
+
+package "BETter.Wallet.Entities" {
+    class User <<AggregateRoot>> {
+        + Id : Guid
+        + Username : string
+        + Email : string
+        + PasswordHash : string
+        + IsAdultConfirmed : bool
+        + CreatedAt : DateTimeOffset
+    }
+
+    class Wallet <<AggregateRoot>> {
+        + Id : Guid
+        + UserId : Guid
+        + AvailableBalance : decimal
+        + FrozenBalance : decimal
+        + BonusBalance : decimal
+        + UpdatedAt : DateTimeOffset
+        + Version : long
+        + BettingLimits : BettingLimits?
+        + LedgerEntries : IReadOnlyCollection<LedgerEntry>
+        --
+        + EnsureCanDeposit(amount : decimal, depositedToday : decimal) : void
+        + EnsureCanWithdraw(amount : decimal) : void
+        + Deposit(amount : decimal, depositedToday : decimal, occurredAt : DateTimeOffset) : LedgerEntry
+        + Withdraw(amount : decimal, occurredAt : DateTimeOffset) : LedgerEntry
+        + TryHoldStake(betSlipId : Guid, amount : decimal, occurredAt : DateTimeOffset, out ledgerEntry : LedgerEntry?) : bool
+        + SettleWin(betSlipId : Guid, stakeAmount : decimal, payoutAmount : decimal, occurredAt : DateTimeOffset) : LedgerEntry
+        + SettleLoss(betSlipId : Guid, stakeAmount : decimal, occurredAt : DateTimeOffset) : LedgerEntry
+        + RefundVoid(betSlipId : Guid, stakeAmount : decimal, occurredAt : DateTimeOffset) : LedgerEntry
+        + CashOut(betSlipId : Guid, stakeAmount : decimal, cashOutAmount : decimal, occurredAt : DateTimeOffset) : LedgerEntry
+        + ConfigureLimits(dailyDepositLimit : decimal?, singleDepositMaxLimit : decimal?, maxSingleStakeLimit : decimal?, updatedAt : DateTimeOffset) : void
+    }
+
+    class LedgerEntry <<Entity>> {
+        + Id : Guid
+        + WalletId : Guid
+        + BetSlipId : Guid?
+        + Type : TransactionType
+        + Amount : decimal
+        + AvailableBalanceAfter : decimal
+        + FrozenBalanceAfter : decimal
+        + BonusBalanceAfter : decimal
+        + Description : string
+        + CreatedAt : DateTimeOffset
+    }
+
+    class BettingLimits <<Entity>> {
+        + Id : Guid
+        + WalletId : Guid
+        + DailyDepositLimit : decimal?
+        + SingleDepositMaxLimit : decimal?
+        + MaxSingleStakeLimit : decimal?
+        + UpdatedAt : DateTimeOffset
+        --
+        + Update(dailyDepositLimit : decimal?, singleDepositMaxLimit : decimal?, maxSingleStakeLimit : decimal?, updatedAt : DateTimeOffset) : void
+        + EnsureDepositWithinLimits(depositAmount : decimal, depositedToday : decimal) : void
+        + EnsureStakeWithinLimits(stakeAmount : decimal) : void
+    }
+}
+
+package "BETter.Wallet.Ports" {
+    interface IWalletRepository <<OutboundPort>> {
+        + GetByIdAsync(walletId : Guid, ct : CancellationToken) : Task<Wallet?>
+        + GetByUserIdAsync(userId : Guid, ct : CancellationToken) : Task<Wallet?>
+        + GetDailyDepositTotalAsync(walletId : Guid, utcDayStart : DateTimeOffset, ct : CancellationToken) : Task<decimal>
+        + AddAsync(wallet : Wallet, ct : CancellationToken) : Task
+        + UpdateAsync(wallet : Wallet, ct : CancellationToken) : Task
+    }
+
+    interface IPaymentGatewayPort <<OutboundPort>> {
+        + AuthorizeDepositAsync(userId : Guid, amount : decimal, ct : CancellationToken) : Task<bool>
+        + ProcessWithdrawalAsync(userId : Guid, amount : decimal, ct : CancellationToken) : Task<bool>
+    }
+}
+
+package "BETter.Domain.Ports" {
+    interface IWalletPort <<OutboundPort>> {
+        + HoldStakeAsync(userId : Guid, betSlipId : Guid, amount : decimal, ct : CancellationToken) : Task<bool>
+        + SettleWinAsync(userId : Guid, betSlipId : Guid, stakeAmount : decimal, payoutAmount : decimal, ct : CancellationToken) : Task
+        + SettleLossAsync(userId : Guid, betSlipId : Guid, stakeAmount : decimal, ct : CancellationToken) : Task
+        + RefundVoidAsync(userId : Guid, betSlipId : Guid, stakeAmount : decimal, ct : CancellationToken) : Task
+        + CashOutAsync(userId : Guid, betSlipId : Guid, stakeAmount : decimal, cashOutAmount : decimal, ct : CancellationToken) : Task
+    }
+}
+
+package "BETter.Wallet.Services" {
+    interface IWalletService <<DomainService>> {
+        + DepositAsync(userId : Guid, amount : decimal, ct : CancellationToken) : Task<LedgerEntry>
+        + WithdrawAsync(userId : Guid, amount : decimal, ct : CancellationToken) : Task<LedgerEntry>
+        + UpdateBettingLimitsAsync(userId : Guid, dailyDepositLimit : decimal?, singleDepositMaxLimit : decimal?, maxSingleStakeLimit : decimal?, ct : CancellationToken) : Task
+    }
+
+    class WalletService <<DomainService>> {
+        + DepositAsync(userId : Guid, amount : decimal, ct : CancellationToken) : Task<LedgerEntry>
+        + WithdrawAsync(userId : Guid, amount : decimal, ct : CancellationToken) : Task<LedgerEntry>
+        + HoldStakeAsync(userId : Guid, betSlipId : Guid, amount : decimal, ct : CancellationToken) : Task<bool>
+        + SettleWinAsync(userId : Guid, betSlipId : Guid, stakeAmount : decimal, payoutAmount : decimal, ct : CancellationToken) : Task
+        + SettleLossAsync(userId : Guid, betSlipId : Guid, stakeAmount : decimal, ct : CancellationToken) : Task
+        + RefundVoidAsync(userId : Guid, betSlipId : Guid, stakeAmount : decimal, ct : CancellationToken) : Task
+        + CashOutAsync(userId : Guid, betSlipId : Guid, stakeAmount : decimal, cashOutAmount : decimal, ct : CancellationToken) : Task
+        + UpdateBettingLimitsAsync(userId : Guid, dailyDepositLimit : decimal?, singleDepositMaxLimit : decimal?, maxSingleStakeLimit : decimal?, ct : CancellationToken) : Task
+    }
+}
+
+' Kompozycje i powiązania encji (z krotnościami)
+User "1" -- "1" Wallet : owns
+Wallet "1" *-- "0..*" LedgerEntry : contains
+Wallet "1" *-- "0..1" BettingLimits : enforces
+
+' Powiązania z enumami
+LedgerEntry --> TransactionType
+
+' Relacje realizacji i dziedziczenia interfejsów
+IWalletService --|> IWalletPort
+WalletService ..|> IWalletService
+
+' Zależności serwisów i portów
+WalletService --> IWalletRepository : uses
+WalletService --> IPaymentGatewayPort : uses
+WalletService ..> Wallet : orchestrates
+WalletService ..> LedgerEntry : returns
+
+IWalletRepository ..> Wallet : persists
+@enduml
