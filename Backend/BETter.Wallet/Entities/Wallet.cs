@@ -265,10 +265,11 @@ public class Wallet
 
     private static decimal ValidatePositiveAmount(decimal amount, string fieldName)
     {
-        if (amount <= 0m)
+        var rounded = RoundMoney(amount);
+        if (rounded <= 0m)
             throw new DomainException($"{fieldName} must be greater than zero.");
 
-        return RoundMoney(amount);
+        return rounded;
     }
 
     private static decimal ValidateNonNegativeAmount(decimal amount, string fieldName)

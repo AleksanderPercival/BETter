@@ -5,16 +5,16 @@ namespace BETter.Wallet.Entities;
 
 public class LedgerEntry
 {
-    public Guid Id { get; }
-    public Guid WalletId { get; }
-    public Guid? BetSlipId { get; }
-    public TransactionType Type { get; }
-    public decimal Amount { get; }
-    public decimal AvailableBalanceAfter { get; }
-    public decimal FrozenBalanceAfter { get; }
-    public decimal BonusBalanceAfter { get; }
-    public string Description { get; }
-    public DateTimeOffset CreatedAt { get; }
+    public Guid Id { get; private set; }
+    public Guid WalletId { get; private set; }
+    public Guid? BetSlipId { get; private set; }
+    public TransactionType Type { get; private set; }
+    public decimal Amount { get; private set; }
+    public decimal AvailableBalanceAfter { get; private set; }
+    public decimal FrozenBalanceAfter { get; private set; }
+    public decimal BonusBalanceAfter { get; private set; }
+    public string Description { get; private set; }
+    public DateTimeOffset CreatedAt { get; private set; }
 
     private LedgerEntry()
     {
@@ -33,6 +33,8 @@ public class LedgerEntry
         string description,
         DateTimeOffset createdAt)
     {
+        var roundedAmount = Math.Round(amount, 2, MidpointRounding.AwayFromZero);
+
         if (id == Guid.Empty)
             throw new DomainException("LedgerEntry Id cannot be empty.");
         if (walletId == Guid.Empty)
@@ -41,7 +43,7 @@ public class LedgerEntry
             throw new DomainException("BetSlipId cannot be empty when specified.");
         if (!Enum.IsDefined(type))
             throw new DomainException($"Invalid transaction type: {type}.");
-        if (amount <= 0m)
+        if (roundedAmount <= 0m)
             throw new DomainException("Ledger entry amount must be greater than zero.");
         if (availableBalanceAfter < 0m || frozenBalanceAfter < 0m || bonusBalanceAfter < 0m)
             throw new DomainException("Post-operation wallet balances cannot be negative.");
@@ -52,7 +54,7 @@ public class LedgerEntry
         WalletId = walletId;
         BetSlipId = betSlipId;
         Type = type;
-        Amount = Math.Round(amount, 2, MidpointRounding.AwayFromZero);
+        Amount = roundedAmount;
         AvailableBalanceAfter = Math.Round(availableBalanceAfter, 2, MidpointRounding.AwayFromZero);
         FrozenBalanceAfter = Math.Round(frozenBalanceAfter, 2, MidpointRounding.AwayFromZero);
         BonusBalanceAfter = Math.Round(bonusBalanceAfter, 2, MidpointRounding.AwayFromZero);

@@ -52,18 +52,19 @@ public class BettingLimits
 
     public void EnsureDepositWithinLimits(decimal depositAmount, decimal depositedToday)
     {
-        if (depositAmount <= 0m)
+        var roundedDeposit = Math.Round(depositAmount, 2, MidpointRounding.AwayFromZero);
+        if (roundedDeposit <= 0m)
             throw new DomainException("Deposit amount must be greater than zero.");
         if (depositedToday < 0m)
             throw new DomainException("Deposited today total cannot be negative.");
 
-        if (SingleDepositMaxLimit is decimal maxSingle && depositAmount > maxSingle)
+        if (SingleDepositMaxLimit is decimal maxSingle && roundedDeposit > maxSingle)
         {
             throw new DomainException(
-                $"Deposit amount ({depositAmount:F2} PLN) exceeds responsible gaming single deposit limit ({maxSingle:F2} PLN).");
+                $"Deposit amount ({roundedDeposit:F2} PLN) exceeds responsible gaming single deposit limit ({maxSingle:F2} PLN).");
         }
 
-        if (DailyDepositLimit is decimal maxDaily && depositedToday + depositAmount > maxDaily)
+        if (DailyDepositLimit is decimal maxDaily && depositedToday + roundedDeposit > maxDaily)
         {
             throw new DomainException(
                 $"Deposit violates daily responsible gaming limit ({maxDaily:F2} PLN).");
@@ -72,13 +73,14 @@ public class BettingLimits
 
     public void EnsureStakeWithinLimits(decimal stakeAmount)
     {
-        if (stakeAmount <= 0m)
+        var roundedStake = Math.Round(stakeAmount, 2, MidpointRounding.AwayFromZero);
+        if (roundedStake <= 0m)
             throw new DomainException("Stake amount must be greater than zero.");
 
-        if (MaxSingleStakeLimit is decimal maxStake && stakeAmount > maxStake)
+        if (MaxSingleStakeLimit is decimal maxStake && roundedStake > maxStake)
         {
             throw new DomainException(
-                $"Stake ({stakeAmount:F2} PLN) exceeds responsible gaming max single stake ({maxStake:F2} PLN).");
+                $"Stake ({roundedStake:F2} PLN) exceeds responsible gaming max single stake ({maxStake:F2} PLN).");
         }
     }
 
@@ -87,9 +89,10 @@ public class BettingLimits
         if (!limit.HasValue)
             return null;
 
-        if (limit.Value <= 0m)
+        var rounded = Math.Round(limit.Value, 2, MidpointRounding.AwayFromZero);
+        if (rounded <= 0m)
             throw new DomainException($"{fieldName} must be greater than zero when specified.");
 
-        return Math.Round(limit.Value, 2, MidpointRounding.AwayFromZero);
+        return rounded;
     }
 }
