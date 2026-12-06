@@ -177,6 +177,48 @@ package "BETter.Domain.Services" {
         + {static} Success() : ValidationResult
         + {static} Failure(errorMessage : string, conflictingSportEventIds : IReadOnlyCollection<Guid>?) : ValidationResult
     }
+
+    interface ISettlementEngine <<DomainService>> {
+        + SettleSportEventAsync(sportEventId : Guid, ct : CancellationToken) : Task<EventSettlementSummary>
+        + SettleSportEventAsync(sportEvent : SportEvent, ct : CancellationToken) : Task<EventSettlementSummary>
+    }
+
+    class SettlementEngine {
+        + SettleSportEventAsync(sportEventId : Guid, ct : CancellationToken) : Task<EventSettlementSummary>
+        + SettleSportEventAsync(sportEvent : SportEvent, ct : CancellationToken) : Task<EventSettlementSummary>
+    }
+
+    class EventSettlementSummary <<record>> {
+        + SportEventId : Guid
+        + EventStatus : EventStatus
+        + SettledSelectionsCount : int
+        + ProcessedSlipsCount : int
+        + WonSlipsCount : int
+        + LostSlipsCount : int
+        + VoidSlipsCount : int
+        + RemainingOpenSlipsCount : int
+    }
+
+    interface ICashOutService <<DomainService>> {
+        + CalculateCashOutOfferAsync(betSlipId : Guid, ct : CancellationToken) : Task<CashOutOffer>
+        + ExecuteCashOutAsync(userId : Guid, betSlipId : Guid, expectedAmount : decimal, ct : CancellationToken) : Task<BetSlip>
+    }
+
+    class CashOutService {
+        + {static} DefaultMarginMultiplier : decimal = 0.90m
+        + MarginMultiplier : decimal
+        --
+        + CalculateCashOutOfferAsync(betSlipId : Guid, ct : CancellationToken) : Task<CashOutOffer>
+        + ExecuteCashOutAsync(userId : Guid, betSlipId : Guid, expectedAmount : decimal, ct : CancellationToken) : Task<BetSlip>
+    }
+
+    class CashOutOffer <<record>> {
+        + BetSlipId : Guid
+        + IsAvailable : bool
+        + CashOutAmount : decimal
+        + MarginMultiplier : decimal
+        + UnavailableReason : string?
+    }
 }
 
 package "BETter.Domain.Ports" {
@@ -224,12 +266,23 @@ BetSlipItem --> SelectionStatus
 ' Relacje realizacji interfejsów
 CouponCalculator ..|> ICouponCalculator
 AntiCorrelationValidator ..|> IAntiCorrelationValidator
+SettlementEngine ..|> ISettlementEngine
+CashOutService ..|> ICashOutService
 
 ' Zależności serwisów i portów
 CouponCalculator ..> BetSlip : calculates
 CouponCalculator ..> CouponCalculationResult : returns
 AntiCorrelationValidator ..> BetSlip : validates
 AntiCorrelationValidator ..> ValidationResult : returns
+SettlementEngine --> ISportEventRepository
+SettlementEngine --> IBetSlipRepository
+SettlementEngine --> IWalletPort
+SettlementEngine --> ICouponCalculator
+SettlementEngine ..> EventSettlementSummary : returns
+CashOutService --> IBetSlipRepository
+CashOutService --> ISportEventRepository
+CashOutService --> IWalletPort
+CashOutService ..> CashOutOffer : returns
 
 IBetSlipRepository ..> BetSlip : persists
 ISportEventRepository ..> SportEvent : persists
