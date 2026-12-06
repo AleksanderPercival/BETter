@@ -1,11 +1,13 @@
 using BETter.Domain.Ports;
 using BETter.Infrastructure.Adapters;
 using BETter.Infrastructure.External.Espn;
+using BETter.Infrastructure.Live;
 using BETter.Infrastructure.Persistence;
 using BETter.Infrastructure.Repositories;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace BETter.Infrastructure;
 
@@ -39,6 +41,10 @@ public static class DependencyInjection
         services.AddScoped<IBetSlipRepository, BetSlipRepository>();
         services.AddScoped<WalletRepository>();
         services.AddScoped<IWalletPort, WalletPortAdapter>();
+
+        services.AddScoped<ISettlementEngine, LiveSettlementEngine>();
+        services.AddScoped<ICashOutCoordinator, LiveCashOutService>();
+        services.TryAddSingleton<ILiveBettingBroadcaster, NullLiveBettingBroadcaster>();
 
         services.Configure<EspnOptions>(configuration.GetSection(EspnOptions.SectionName));
 

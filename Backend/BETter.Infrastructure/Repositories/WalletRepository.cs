@@ -12,6 +12,25 @@ public sealed record WalletSnapshot(
     decimal FrozenBalance,
     decimal BonusBalance);
 
+public sealed record LedgerEntrySnapshot(
+    Guid Id,
+    Guid WalletId,
+    Guid? BetSlipId,
+    string Type,
+    decimal Amount,
+    decimal AvailableBalanceAfter,
+    decimal FrozenBalanceAfter,
+    decimal BonusBalanceAfter,
+    string Description,
+    DateTimeOffset CreatedAt);
+
+public sealed record BettingLimitsSnapshot(
+    Guid WalletId,
+    decimal? DailyDepositLimit,
+    decimal? SingleDepositMaxLimit,
+    decimal? MaxSingleStakeLimit,
+    DateTimeOffset UpdatedAt);
+
 /// <summary>
 /// Adapter repozytorium portfela dla PostgreSQL (EF Core).
 /// Zapewnia atomowość subkont, zapis w Ledgerze (PU-05) i kontrolę współbieżności (WNF-02).
@@ -90,6 +109,108 @@ public class WalletRepository
     {
         var wallet = await GetOrCreateByUserIdAsync(userId, cancellationToken);
         return ToSnapshot(wallet);
+    }
+
+    public async Task<IReadOnlyList<LedgerEntrySnapshot>> GetLedgerEntriesAsync(
+        Guid userId,
+        int limit = 50,
+        CancellationToken cancellationToken = default)
+    {
+        var clampedLimit = Math.Clamp(limit, 1, 200);
+        var wallet = await GetOrCreateByUserIdAsync(userId, cancellationToken);
+
+        var entries = await _dbContext.LedgerEntries
+            .AsNoTracking()
+            .Where(le => le.WalletId == wallet.Id)
+            .ToListAsync(cancellationToken);
+
+        return entries
+            .OrderByDescending(le => le.CreatedAt)
+            .Take(clampedLimit)
+            .Select(le => new LedgerEntrySnapshot(
+                le.Id,
+                le.WalletId,
+                le.BetSlipId,
+                le.Type.ToString(),
+                le.Amount,
+                le.AvailableBalanceAfter,
+                le.FrozenBalanceAfter,
+                le.BonusBalanceAfter,
+                le.Description,
+                le.CreatedAt))
+            .ToList();
+    }
+
+    public async Task<BettingLimitsSnapshot> GetBettingLimitsAsync(
+        Guid userId,
+        CancellationToken cancellationToken = default)
+    {
+        var wallet = await GetOrCreateByUserIdAsync(userId, cancellationToken);
+        var limits = wallet.BettingLimits;
+
+        return new BettingLimitsSnapshot(
+            wallet.Id,
+            limits?.DailyDepositLimit,
+            limits?.SingleDepositMaxLimit,
+            limits?.MaxSingleStakeLimit,
+            limits?.UpdatedAt ?? wallet.UpdatedAt);
+    }
+
+    public async Task<BettingLimitsSnapshot> UpdateBettingLimitsAsync(
+        Guid userId,
+        decimal? dailyDepositLimit,
+        decimal? singleDepositMaxLimit,
+        decimal? maxSingleStakeLimit,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedDaily = NormalizeOptionalLimit(dailyDepositLimit, nameof(dailyDepositLimit));
+        var normalizedSingle = NormalizeOptionalLimit(singleDepositMaxLimit, nameof(singleDepositMaxLimit));
+        var normalizedStake = NormalizeOptionalLimit(maxSingleStakeLimit, nameof(maxSingleStakeLimit));
+
+        if (normalizedSingle.HasValue && normalizedDaily.HasValue && normalizedSingle.Value > normalizedDaily.Value)
+        {
+            throw new DomainException("Single deposit limit cannot exceed daily deposit limit.");
+        }
+
+        return await _dbContext.ExecuteInTransactionAsync(async ct =>
+        {
+            var wallet = await GetOrCreateByUserIdAsync(userId, ct);
+            var now = DateTimeOffset.UtcNow;
+
+            if (wallet.BettingLimits is null)
+            {
+                var createdLimits = new BettingLimitsEntity
+                {
+                    Id = Guid.NewGuid(),
+                    WalletId = wallet.Id,
+                    DailyDepositLimit = normalizedDaily,
+                    SingleDepositMaxLimit = normalizedSingle,
+                    MaxSingleStakeLimit = normalizedStake,
+                    UpdatedAt = now
+                };
+                wallet.BettingLimits = createdLimits;
+                await _dbContext.BettingLimits.AddAsync(createdLimits, ct);
+            }
+            else
+            {
+                wallet.BettingLimits.DailyDepositLimit = normalizedDaily;
+                wallet.BettingLimits.SingleDepositMaxLimit = normalizedSingle;
+                wallet.BettingLimits.MaxSingleStakeLimit = normalizedStake;
+                wallet.BettingLimits.UpdatedAt = now;
+            }
+
+            wallet.UpdatedAt = now;
+            wallet.Version++;
+
+            await _dbContext.SaveChangesAsync(ct);
+
+            return new BettingLimitsSnapshot(
+                wallet.Id,
+                wallet.BettingLimits.DailyDepositLimit,
+                wallet.BettingLimits.SingleDepositMaxLimit,
+                wallet.BettingLimits.MaxSingleStakeLimit,
+                wallet.BettingLimits.UpdatedAt);
+        }, cancellationToken);
     }
 
     public async Task<WalletSnapshot> DepositAsync(Guid userId, decimal amount, CancellationToken cancellationToken = default)
@@ -348,12 +469,29 @@ public class WalletRepository
 
     private static decimal ValidatePositiveAmount(decimal amount, string fieldName)
     {
-        if (amount <= 0m)
+        var rounded = Math.Round(amount, 2, MidpointRounding.AwayFromZero);
+        if (rounded <= 0m)
         {
             throw new DomainException($"{fieldName} must be greater than zero.");
         }
 
-        return Math.Round(amount, 2, MidpointRounding.AwayFromZero);
+        return rounded;
+    }
+
+    private static decimal? NormalizeOptionalLimit(decimal? limit, string fieldName)
+    {
+        if (!limit.HasValue)
+        {
+            return null;
+        }
+
+        var rounded = Math.Round(limit.Value, 2, MidpointRounding.AwayFromZero);
+        if (rounded <= 0m)
+        {
+            throw new DomainException($"{fieldName} must be greater than zero when specified.");
+        }
+
+        return rounded;
     }
 
     private static void EnsureSufficientFrozenBalance(WalletEntity wallet, decimal stakeAmount)
