@@ -198,9 +198,13 @@ export function MyBetsView({
     setBusySlipId(slipId);
 
     try {
+      const currentQuote = quotes[slipId];
       const response = await fetch(`/api/slips/${slipId}/cashout`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          expectedAmount: currentQuote?.amount ?? null,
+        }),
       });
 
       const payload = await response.json().catch(() => null);

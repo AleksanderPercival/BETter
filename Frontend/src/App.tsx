@@ -151,6 +151,7 @@ export function App() {
   const [mockSlips, setMockSlips] = useState<UserBetSlipDto[]>([]);
 
   const [events, setEvents] = useState<SportEvent[]>([]);
+  const eventsRef = useRef<SportEvent[]>([]);
   const [selectedLeague, setSelectedLeague] = useState<string>('Wszystkie');
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isBackendConnected, setIsBackendConnected] = useState<boolean>(false);
@@ -256,6 +257,10 @@ export function App() {
     };
   }, []);
 
+  useEffect(() => {
+    eventsRef.current = events;
+  }, [events]);
+
   const triggerOddsFlash = useCallback((selectionId: string, direction: 'up' | 'down') => {
     setOddsFlash((prev) => ({ ...prev, [selectionId]: direction }));
 
@@ -279,11 +284,36 @@ export function App() {
       if (typeof nextOddsRaw !== 'number' || !payload.selectionId) return;
 
       const roundedNextOdds = Number(nextOddsRaw.toFixed(2));
-      let detectedDirection: 'up' | 'down' | null = null;
+      const targetEventId = payload.sportEventId ?? payload.eventId;
+
+      let baselineOdds: number | undefined =
+        typeof payload.oldOdds === 'number' ? payload.oldOdds : undefined;
+
+      if (baselineOdds === undefined) {
+        for (const ev of eventsRef.current) {
+          if (targetEventId && ev.id !== targetEventId) continue;
+          for (const mkt of ev.markets) {
+            if (payload.marketId && mkt.id !== payload.marketId) continue;
+            const found = mkt.selections.find((s) => s.id === payload.selectionId);
+            if (found) {
+              baselineOdds = found.odds;
+              break;
+            }
+          }
+          if (baselineOdds !== undefined) break;
+        }
+      }
+
+      if (baselineOdds !== undefined) {
+        if (roundedNextOdds > baselineOdds) {
+          triggerOddsFlash(payload.selectionId, 'up');
+        } else if (roundedNextOdds < baselineOdds) {
+          triggerOddsFlash(payload.selectionId, 'down');
+        }
+      }
 
       setEvents((prevEvents) =>
         prevEvents.map((ev) => {
-          const targetEventId = payload.sportEventId ?? payload.eventId;
           if (targetEventId && ev.id !== targetEventId) return ev;
 
           return {
@@ -293,28 +323,16 @@ export function App() {
 
               return {
                 ...mkt,
-                selections: mkt.selections.map((sel) => {
-                  if (sel.id !== payload.selectionId) return sel;
-
-                  const baseline =
-                    typeof payload.oldOdds === 'number' ? payload.oldOdds : sel.odds;
-                  if (roundedNextOdds > baseline) {
-                    detectedDirection = 'up';
-                  } else if (roundedNextOdds < baseline) {
-                    detectedDirection = 'down';
-                  }
-
-                  return { ...sel, odds: roundedNextOdds };
-                }),
+                selections: mkt.selections.map((sel) =>
+                  sel.id === payload.selectionId
+                    ? { ...sel, odds: roundedNextOdds }
+                    : sel
+                ),
               };
             }),
           };
         })
       );
-
-      if (detectedDirection) {
-        triggerOddsFlash(payload.selectionId, detectedDirection);
-      }
 
       setSlipItems((prevItems) =>
         prevItems.map((item) =>
@@ -775,7 +793,9 @@ export function App() {
     ? activeServerCalc.potentialPayout
     : localPotentialWin;
 
-  const handleQuickDeposit = async (amount: number) => {
+  const handleQuickDeposit = async (
+    amount: number
+  ): Promise<{ ok: boolean; error?: string }> => {
     setFeedback(null);
 
     if (!isBackendConnected) {
@@ -787,7 +807,7 @@ export function App() {
         type: 'success',
         text: `Doładowano saldo dostępne o +${amount.toFixed(2)} PLN (tryb mock).`,
       });
-      return;
+      return { ok: true };
     }
 
     try {
@@ -800,13 +820,14 @@ export function App() {
       const payload = await response.json().catch(() => null);
 
       if (!response.ok) {
+        const errorText =
+          payload?.error ??
+          `Nie udało się zrealizować depozytu (HTTP ${response.status}).`;
         setFeedback({
           type: 'error',
-          text:
-            payload?.error ??
-            `Nie udało się zrealizować depozytu (HTTP ${response.status}).`,
+          text: errorText,
         });
-        return;
+        return { ok: false, error: errorText };
       }
 
       if (payload && typeof payload.availableBalance === 'number') {
@@ -821,11 +842,14 @@ export function App() {
         type: 'success',
         text: `Doładowano saldo dostępne o +${amount.toFixed(2)} PLN.`,
       });
+      return { ok: true };
     } catch {
+      const errorText = 'Brak połączenia z serwerem BETter.Api podczas depozytu.';
       setFeedback({
         type: 'error',
-        text: 'Brak połączenia z serwerem BETter.Api podczas depozytu.',
+        text: errorText,
       });
+      return { ok: false, error: errorText };
     }
   };
 

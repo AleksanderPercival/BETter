@@ -66,17 +66,23 @@ export function DemoSimulatorModal({
         body: JSON.stringify(body),
       });
 
+      const payload = await response.json().catch(() => null);
+
       if (response.ok) {
         setLogText(`${successLabel} — wysłano przez backend (${endpointPath}).`);
-      } else {
+      } else if (response.status === 404) {
         localFallback();
         setLogText(
-          `${successLabel} — zasymulowano w UI (backend zwrócił HTTP ${response.status} dla ${endpointPath}).`
+          `${successLabel} — zasymulowano w UI (endpoint ${endpointPath} nie jest jeszcze wdrożony na backendzie).`
+        );
+      } else {
+        setLogText(
+          payload?.error ??
+            `Backend odrzucił symulację (HTTP ${response.status}) dla ${endpointPath}.`
         );
       }
     } catch {
-      localFallback();
-      setLogText(`${successLabel} — zasymulowano lokalnie w UI.`);
+      setLogText(`Błąd połączenia z serwerem dla ${endpointPath}.`);
     } finally {
       setIsBusy(false);
     }

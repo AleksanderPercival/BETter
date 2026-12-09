@@ -23,7 +23,7 @@ interface WalletModalProps {
   wallet: WalletState;
   isBackendConnected: boolean;
   onWalletUpdated: (wallet: Partial<WalletState>) => void;
-  onQuickDeposit: (amount: number) => Promise<void>;
+  onQuickDeposit: (amount: number) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export function WalletModal({
@@ -85,6 +85,47 @@ export function WalletModal({
     };
   }, [isOpen, tab, isBackendConnected]);
 
+  useEffect(() => {
+    if (!isOpen || tab !== 'LIMITS' || !isBackendConnected) {
+      return;
+    }
+
+    let cancelled = false;
+
+    fetch('/api/wallet/limits')
+      .then(async (response) => {
+        if (!response.ok) {
+          return;
+        }
+        const data = await response.json().catch(() => null);
+        if (!cancelled && data) {
+          setDailyDepositLimit(
+            data.dailyDepositLimit !== null && data.dailyDepositLimit !== undefined
+              ? String(data.dailyDepositLimit)
+              : ''
+          );
+          setSingleDepositMaxLimit(
+            data.singleDepositMaxLimit !== null &&
+              data.singleDepositMaxLimit !== undefined
+              ? String(data.singleDepositMaxLimit)
+              : ''
+          );
+          setMaxSingleStakeLimit(
+            data.maxSingleStakeLimit !== null && data.maxSingleStakeLimit !== undefined
+              ? String(data.maxSingleStakeLimit)
+              : ''
+          );
+        }
+      })
+      .catch(() => {
+        // Zachowujemy bieżące wartości formularza, gdy endpoint GET /api/wallet/limits nie jest jeszcze dostępny
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, tab, isBackendConnected]);
+
   const handleManualRefreshLedger = useCallback(async () => {
     if (!isBackendConnected) {
       return;
@@ -127,11 +168,21 @@ export function WalletModal({
 
     setIsProcessing(true);
     try {
-      await onQuickDeposit(amount);
+      const result = await onQuickDeposit(amount);
+      if (!result.ok) {
+        setStatusMsg({
+          type: 'error',
+          text:
+            result.error ??
+            'Nie udało się zrealizować depozytu na Saldzie dostępnym.',
+        });
+        return;
+      }
+
       setLedgerLoaded(false);
       setStatusMsg({
         type: 'success',
-        text: `Zlecono wpłatę ${amount.toFixed(2)} PLN na Saldo dostępne.`,
+        text: `Doładowano saldo dostępne o +${amount.toFixed(2)} PLN.`,
       });
     } finally {
       setIsProcessing(false);
