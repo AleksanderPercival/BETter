@@ -6,6 +6,8 @@ namespace BETter.Wallet.Services;
 
 public class WalletService : IWalletService
 {
+    public const int MaxLedgerHistoryLimit = 500;
+
     private readonly IWalletRepository _walletRepository;
     private readonly IPaymentGatewayPort _paymentGateway;
     private readonly TimeProvider _timeProvider;
@@ -21,6 +23,25 @@ public class WalletService : IWalletService
         _walletRepository = walletRepository;
         _paymentGateway = paymentGateway;
         _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    public Task<Entities.Wallet> GetWalletAsync(
+        Guid userId,
+        CancellationToken cancellationToken = default) =>
+        LoadWalletAsync(userId, cancellationToken);
+
+    public async Task<IReadOnlyList<LedgerEntry>> GetLedgerHistoryAsync(
+        Guid userId,
+        int limit = 50,
+        CancellationToken cancellationToken = default)
+    {
+        if (limit <= 0)
+            throw new DomainException("Ledger history limit must be greater than zero.");
+
+        var effectiveLimit = Math.Min(limit, MaxLedgerHistoryLimit);
+        var wallet = await LoadWalletAsync(userId, cancellationToken);
+
+        return await _walletRepository.GetLedgerEntriesAsync(wallet.Id, effectiveLimit, cancellationToken);
     }
 
     public async Task<LedgerEntry> DepositAsync(

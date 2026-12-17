@@ -53,6 +53,21 @@ public class WalletRepository : IWalletRepository
         return depositedTodayEntries.Sum();
     }
 
+    public async Task<IReadOnlyList<LedgerEntry>> GetLedgerEntriesAsync(
+        Guid walletId,
+        int limit = 50,
+        CancellationToken cancellationToken = default)
+    {
+        var effectiveLimit = Math.Clamp(limit, 1, 500);
+
+        return await _dbContext.LedgerEntries
+            .AsNoTracking()
+            .Where(le => le.WalletId == walletId)
+            .OrderByDescending(le => le.CreatedAt)
+            .Take(effectiveLimit)
+            .ToListAsync(cancellationToken);
+    }
+
     public async Task AddAsync(
         Wallet.Entities.Wallet wallet,
         CancellationToken cancellationToken = default)
