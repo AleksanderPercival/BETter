@@ -1,6 +1,6 @@
 using System.Data;
 using BETter.Domain.Entities;
-using BETter.Infrastructure.Persistence.Entities;
+using BETter.Wallet.Entities;
 using Microsoft.EntityFrameworkCore;
 
 namespace BETter.Infrastructure.Persistence;
@@ -18,10 +18,10 @@ public class BetterDbContext : DbContext
     public DbSet<BetSlip> BetSlips => Set<BetSlip>();
     public DbSet<BetSlipItem> BetSlipItems => Set<BetSlipItem>();
 
-    public DbSet<UserEntity> Users => Set<UserEntity>();
-    public DbSet<WalletEntity> Wallets => Set<WalletEntity>();
-    public DbSet<LedgerEntryEntity> LedgerEntries => Set<LedgerEntryEntity>();
-    public DbSet<BettingLimitsEntity> BettingLimits => Set<BettingLimitsEntity>();
+    public DbSet<User> Users => Set<User>();
+    public DbSet<Wallet.Entities.Wallet> Wallets => Set<Wallet.Entities.Wallet>();
+    public DbSet<LedgerEntry> LedgerEntries => Set<LedgerEntry>();
+    public DbSet<BettingLimits> BettingLimits => Set<BettingLimits>();
 
     public async Task<TResult> ExecuteInTransactionAsync<TResult>(
         Func<CancellationToken, Task<TResult>> operation,
@@ -179,7 +179,7 @@ public class BetterDbContext : DbContext
 
     private static void ConfigureWalletEntities(ModelBuilder modelBuilder)
     {
-        modelBuilder.Entity<UserEntity>(entity =>
+        modelBuilder.Entity<User>(entity =>
         {
             entity.ToTable("users");
             entity.HasKey(u => u.Id);
@@ -192,14 +192,9 @@ public class BetterDbContext : DbContext
             entity.Property(u => u.PasswordHash).HasMaxLength(256).IsRequired();
             entity.Property(u => u.IsAdultConfirmed).IsRequired();
             entity.Property(u => u.CreatedAt).IsRequired();
-
-            entity.HasOne(u => u.Wallet)
-                .WithOne(w => w.User)
-                .HasForeignKey<WalletEntity>(w => w.UserId)
-                .OnDelete(DeleteBehavior.Cascade);
         });
 
-        modelBuilder.Entity<WalletEntity>(entity =>
+        modelBuilder.Entity<Wallet.Entities.Wallet>(entity =>
         {
             entity.ToTable("wallets");
             entity.HasKey(w => w.Id);
@@ -215,18 +210,27 @@ public class BetterDbContext : DbContext
 
             entity.Property(w => w.Version).IsConcurrencyToken();
 
+            entity.HasOne<User>()
+                .WithOne()
+                .HasForeignKey<Wallet.Entities.Wallet>(w => w.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+
             entity.HasOne(w => w.BettingLimits)
                 .WithOne()
-                .HasForeignKey<BettingLimitsEntity>(l => l.WalletId)
+                .HasForeignKey<BettingLimits>(l => l.WalletId)
                 .OnDelete(DeleteBehavior.Cascade);
 
             entity.HasMany(w => w.LedgerEntries)
                 .WithOne()
                 .HasForeignKey(le => le.WalletId)
                 .OnDelete(DeleteBehavior.Cascade);
+
+            entity.Navigation(w => w.LedgerEntries)
+                .HasField("_ledgerEntries")
+                .UsePropertyAccessMode(PropertyAccessMode.Field);
         });
 
-        modelBuilder.Entity<LedgerEntryEntity>(entity =>
+        modelBuilder.Entity<LedgerEntry>(entity =>
         {
             entity.ToTable("ledger_entries");
             entity.HasKey(le => le.Id);
@@ -245,7 +249,7 @@ public class BetterDbContext : DbContext
             entity.Property(le => le.CreatedAt).IsRequired();
         });
 
-        modelBuilder.Entity<BettingLimitsEntity>(entity =>
+        modelBuilder.Entity<BettingLimits>(entity =>
         {
             entity.ToTable("betting_limits");
             entity.HasKey(l => l.Id);

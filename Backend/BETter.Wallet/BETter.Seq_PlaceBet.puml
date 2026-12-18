@@ -1,0 +1,121 @@
+@startuml BETter_Seq_PlaceBet
+title BETter - Diagram Sekwencji UML 2.0+: PU-09 Zawarcie zakładu w transakcji ACID
+
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 180
+skinparam FontName Arial
+skinparam FontSize 11
+
+skinparam participant {
+    BackgroundColor #F8FAFC
+    BorderColor #1E3A8A
+}
+
+skinparam database {
+    BackgroundColor #FAF5FF
+    BorderColor #6B21A8
+}
+
+actor "Gracz\n(AK-02)" as Player
+participant "Frontend SPA" as Frontend
+participant "PrototypeEndpoints" as Api
+database "BetterDbContext\n(PostgreSQL)" as Db
+participant "AntiCorrelationValidator" as Validator
+participant "CouponCalculator" as Calculator
+participant "WalletService" as WalletSvc
+participant "Wallet" as Wallet
+participant "BetSlipRepository" as SlipRepo
+
+Player -> Frontend : Kliknięcie "Postaw zakład"\n(selekcje + stawka brutto)
+activate Frontend
+
+Frontend -> Api : POST /api/slips/place\n(PlaceSlipRequest)
+activate Api
+
+Api -> Db : ExecuteInTransactionAsync()\nBEGIN TRANSACTION (IsolationLevel.RepeatableRead)
+activate Db
+
+Api -> Db : Pobranie SportEvent / Market / Selection\ni weryfikacja statusów oraz kursów
+
+alt Rynek zamrożony (Suspended Market) lub zmiana kursu Live
+    Api -> Db : ROLLBACK
+    Db --> Api : Transakcja wycofana
+    Api --> Frontend : 400 Bad Request\n(Suspended Market / zmiana kursu)
+    Frontend --> Player : Wyświetlenie komunikatu o blokadzie lub nowym kursie
+else Rynki aktywne i kursy zgodne
+    Api -> Validator : Validate(betSlip) [PU-08]
+    activate Validator
+    Validator --> Api : ValidationResult.Success
+    deactivate Validator
+
+    Api -> Calculator : Calculate(betSlip, grossStake, isTaxFreePromo) [PU-07]
+    activate Calculator
+    Calculator --> Api : CouponCalculationResult\n(podatek 12%, TotalOdds, PotentialPayout)
+    deactivate Calculator
+
+    Api -> WalletSvc : HoldStakeAsync(userId, betSlipId, grossStake) [PU-05]
+    activate WalletSvc
+
+    WalletSvc -> Db : GetByUserIdAsync(userId)
+    Db --> WalletSvc : Wallet (AvailableBalance, FrozenBalance, Version)
+
+    WalletSvc -> Wallet : TryHoldStake(betSlipId, grossStake, now, out ledgerEntry)
+    activate Wallet
+
+    alt Brak środków na Saldzie dostępnym (AvailableBalance < grossStake)
+        Wallet --> WalletSvc : false (stan niezmieniony)
+        deactivate Wallet
+        WalletSvc --> Api : false
+        deactivate WalletSvc
+        Api -> Db : ROLLBACK
+        Db --> Api : Transakcja wycofana
+        Api --> Frontend : 400 Bad Request\n(Insufficient available funds)
+        Frontend --> Player : Komunikat o braku wolnych środków depozytowych
+    else Wystarczające środki na Saldzie dostępnym
+        Wallet -> Wallet : AvailableBalance -= grossStake\nFrozenBalance += grossStake\nVersion++
+        Wallet -> Wallet : Utworzenie niemodyfikowalnego\nLedgerEntry (TransactionType.Hold)
+        Wallet --> WalletSvc : true (ledgerEntry)
+        deactivate Wallet
+
+        WalletSvc -> Db : UpdateAsync(wallet)\nUPDATE wallets SET ... WHERE version = @v\nINSERT INTO ledger_entries ...
+
+        alt 409 Conflict (Concurrency / Double-Spending: DbUpdateConcurrencyException)
+            Db --> WalletSvc : DbUpdateConcurrencyException
+            WalletSvc --> Api : wyjatek współbieżności
+            Api -> Db : ROLLBACK
+            Db --> Api : Transakcja wycofana
+            Api --> Frontend : 409 Conflict\n(Double-Spending protection)
+            Frontend --> Player : Komunikat o konflikcie współbieżności
+        else Zapis Portfela i Ledgera zakończony powodzeniem
+            Db --> WalletSvc : OK
+            WalletSvc --> Api : true
+            deactivate WalletSvc
+
+            Api -> SlipRepo : AddAsync(betSlip) [Status = Open]
+            activate SlipRepo
+            SlipRepo -> Db : INSERT INTO bet_slips, bet_slip_items
+            Db --> SlipRepo : OK
+            SlipRepo --> Api : Task completed
+            deactivate SlipRepo
+
+            Api -> WalletSvc : GetWalletAsync(userId)
+            activate WalletSvc
+            WalletSvc -> Db : GetByUserIdAsync(userId)
+            Db --> WalletSvc : Wallet
+            WalletSvc --> Api : Wallet (zaktualizowane salda)
+            deactivate WalletSvc
+
+            Api -> Db : COMMIT
+            Db --> Api : Transakcja zatwierdzona
+            deactivate Db
+
+            Api --> Frontend : 201 Created (PlaceSlipResponse)
+            deactivate Api
+            Frontend --> Player : Potwierdzenie zakładu\ni aktualizacja sald w UI
+            deactivate Frontend
+        end
+    end
+end
+@enduml

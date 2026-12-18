@@ -31,6 +31,10 @@ public sealed record DepositRequest(
     decimal Amount,
     Guid? UserId = null);
 
+public sealed record WithdrawRequest(
+    decimal Amount,
+    Guid? UserId = null);
+
 public sealed record WalletBalanceResponse(
     Guid UserId,
     Guid WalletId,

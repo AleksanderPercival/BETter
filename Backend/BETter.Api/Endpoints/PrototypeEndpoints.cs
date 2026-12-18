@@ -6,7 +6,8 @@ using BETter.Domain.Ports;
 using BETter.Domain.Services;
 using BETter.Infrastructure.External.Espn;
 using BETter.Infrastructure.Persistence;
-using BETter.Infrastructure.Repositories;
+using BETter.Wallet.Ports;
+using BETter.Wallet.Services;
 using Microsoft.EntityFrameworkCore;
 
 namespace BETter.Api.Endpoints;
@@ -18,6 +19,7 @@ public static class PrototypeEndpoints
         app.MapGet("/api/events", GetEventsAsync);
         app.MapGet("/api/wallet", GetWalletAsync);
         app.MapPost("/api/wallet/deposit", DepositAsync);
+        app.MapPost("/api/wallet/withdraw", WithdrawAsync);
         app.MapPost("/api/slips/calculate", CalculateSlipAsync);
         app.MapPost("/api/slips/place", PlaceSlipAsync);
         app.MapGet("/api/slips", GetUserSlipsAsync);
@@ -41,35 +43,82 @@ public static class PrototypeEndpoints
 
     private static async Task<IResult> GetWalletAsync(
         Guid? userId,
-        WalletRepository walletRepository,
+        IPrototypeWalletProvisioner walletProvisioner,
         CancellationToken cancellationToken)
     {
-        var snapshot = await walletRepository.GetSnapshotAsync(userId ?? WalletRepository.DemoUserId, cancellationToken);
+        var wallet = await walletProvisioner.EnsureWalletExistsAsync(
+            userId ?? PrototypeWalletProvisioner.DemoUserId,
+            cancellationToken);
 
         return Results.Ok(new WalletBalanceResponse(
-            snapshot.UserId,
-            snapshot.WalletId,
-            snapshot.AvailableBalance,
-            snapshot.FrozenBalance,
-            snapshot.BonusBalance));
+            wallet.UserId,
+            wallet.Id,
+            wallet.AvailableBalance,
+            wallet.FrozenBalance,
+            wallet.BonusBalance));
     }
 
     private static async Task<IResult> DepositAsync(
         DepositRequest request,
-        WalletRepository walletRepository,
+        BetterDbContext dbContext,
+        IPrototypeWalletProvisioner walletProvisioner,
+        IWalletService walletService,
         CancellationToken cancellationToken)
     {
         try
         {
-            var effectiveUserId = request.UserId ?? WalletRepository.DemoUserId;
-            var snapshot = await walletRepository.DepositAsync(effectiveUserId, request.Amount, cancellationToken);
+            var effectiveUserId = request.UserId ?? PrototypeWalletProvisioner.DemoUserId;
 
-            return Results.Ok(new WalletBalanceResponse(
-                snapshot.UserId,
-                snapshot.WalletId,
-                snapshot.AvailableBalance,
-                snapshot.FrozenBalance,
-                snapshot.BonusBalance));
+            var response = await dbContext.ExecuteInTransactionAsync(async ct =>
+            {
+                var wallet = await walletProvisioner.EnsureWalletExistsAsync(effectiveUserId, ct);
+                var entry = await walletService.DepositAsync(effectiveUserId, request.Amount, ct);
+
+                return new WalletBalanceResponse(
+                    wallet.UserId,
+                    wallet.Id,
+                    entry.AvailableBalanceAfter,
+                    entry.FrozenBalanceAfter,
+                    entry.BonusBalanceAfter);
+            }, cancellationToken);
+
+            return Results.Ok(response);
+        }
+        catch (DomainException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Results.Conflict(new { error = "Concurrent wallet modification detected. Please retry." });
+        }
+    }
+
+    private static async Task<IResult> WithdrawAsync(
+        WithdrawRequest request,
+        BetterDbContext dbContext,
+        IPrototypeWalletProvisioner walletProvisioner,
+        IWalletService walletService,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var effectiveUserId = request.UserId ?? PrototypeWalletProvisioner.DemoUserId;
+
+            var response = await dbContext.ExecuteInTransactionAsync(async ct =>
+            {
+                var wallet = await walletProvisioner.EnsureWalletExistsAsync(effectiveUserId, ct);
+                var entry = await walletService.WithdrawAsync(effectiveUserId, request.Amount, ct);
+
+                return new WalletBalanceResponse(
+                    wallet.UserId,
+                    wallet.Id,
+                    entry.AvailableBalanceAfter,
+                    entry.FrozenBalanceAfter,
+                    entry.BonusBalanceAfter);
+            }, cancellationToken);
+
+            return Results.Ok(response);
         }
         catch (DomainException ex)
         {
@@ -95,7 +144,7 @@ public static class PrototypeEndpoints
                 return Results.BadRequest(new { error = "At least one selection is required to calculate a bet slip." });
             }
 
-            var betSlip = new BetSlip(Guid.NewGuid(), WalletRepository.DemoUserId, DateTimeOffset.UtcNow);
+            var betSlip = new BetSlip(Guid.NewGuid(), PrototypeWalletProvisioner.DemoUserId, DateTimeOffset.UtcNow);
 
             foreach (var itemInput in request.Items)
             {
@@ -188,7 +237,8 @@ public static class PrototypeEndpoints
         ISportEventRepository sportEventRepository,
         IBetSlipRepository betSlipRepository,
         IWalletPort walletPort,
-        WalletRepository walletRepository,
+        IWalletRepository walletRepository,
+        IPrototypeWalletProvisioner walletProvisioner,
         ICouponCalculator couponCalculator,
         IAntiCorrelationValidator antiCorrelationValidator,
         CancellationToken cancellationToken)
@@ -200,12 +250,14 @@ public static class PrototypeEndpoints
 
         try
         {
-            var effectiveUserId = request.UserId ?? WalletRepository.DemoUserId;
+            var effectiveUserId = request.UserId ?? PrototypeWalletProvisioner.DemoUserId;
             var grossStake = request.EffectiveGrossStake;
 
             // PU-09: Atomowa transakcja bazodanowa (ACID) obejmująca walidację, blokadę Hold w Portfelu i zapis BetSlip
             var response = await dbContext.ExecuteInTransactionAsync(async ct =>
             {
+                await walletProvisioner.EnsureWalletExistsAsync(effectiveUserId, ct);
+
                 var betSlip = new BetSlip(Guid.NewGuid(), effectiveUserId, DateTimeOffset.UtcNow);
 
                 foreach (var itemInput in request.Items)
@@ -287,7 +339,8 @@ public static class PrototypeEndpoints
                 // PU-09 / 6: Zapis encji kuponu ze statusem OPEN
                 await betSlipRepository.AddAsync(betSlip, ct);
 
-                var walletSnapshot = await walletRepository.GetSnapshotAsync(effectiveUserId, ct);
+                var wallet = await walletRepository.GetByUserIdAsync(effectiveUserId, ct)
+                    ?? throw new DomainException($"Wallet for user '{effectiveUserId}' was not found.");
 
                 return new PlaceSlipResponse(
                     betSlip.Id,
@@ -299,9 +352,9 @@ public static class PrototypeEndpoints
                     betSlip.TotalOdds,
                     betSlip.PotentialPayout,
                     betSlip.CreatedAt,
-                    walletSnapshot.AvailableBalance,
-                    walletSnapshot.FrozenBalance,
-                    walletSnapshot.BonusBalance);
+                    wallet.AvailableBalance,
+                    wallet.FrozenBalance,
+                    wallet.BonusBalance);
             }, cancellationToken);
 
             return Results.Created($"/api/slips/{response.SlipId}", response);
@@ -321,7 +374,9 @@ public static class PrototypeEndpoints
         IBetSlipRepository betSlipRepository,
         CancellationToken cancellationToken)
     {
-        var slips = await betSlipRepository.GetByUserIdAsync(userId ?? WalletRepository.DemoUserId, cancellationToken);
+        var slips = await betSlipRepository.GetByUserIdAsync(
+            userId ?? PrototypeWalletProvisioner.DemoUserId,
+            cancellationToken);
         return Results.Ok(slips);
     }
 
