@@ -1,0 +1,202 @@
+@startuml BETter_Seq_CashOut_PU11
+title BETter - Diagram Sekwencji UML 2.0+ dla PU-11: Wcześniejsze zamknięcie otwartego kuponu (Cash-out)
+
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam sequenceMessageAlign left
+skinparam maxMessageSize 220
+
+actor "AK-02: Gracz" as Player
+
+box "Outside - Warstwa Prezentacji" #F8FAFC
+    participant "Frontend SPA\n(Moje Zakłady)" as SPA <<UI Adapter>>
+end box
+
+box "Outside - Primary Adapter (BETter.Api)" #EFF6FF
+    participant "Minimal API\n(CashOutEndpoints)" as Api <<Driving Adapter>>
+end box
+
+box "Inside - Czysta Logika Domenowa i Portfela (BETter.Domain & BETter.Wallet)" #F0FDF4
+    participant "CashOutService\n: ICashOutService" as CashOutSvc <<Domain Service>>
+    participant "slip : BetSlip" as Slip <<AggregateRoot>>
+    participant "WalletService\n: IWalletPort" as WalletSvc <<Domain Service>>
+end box
+
+box "Outside - Secondary Adapters & Persistence (BETter.Infrastructure)" #FAF5FF
+    participant "BetSlipRepository\n: IBetSlipRepository" as SlipRepo <<Driven Adapter>>
+    participant "SportEventRepository\n: ISportEventRepository" as EventRepo <<Driven Adapter>>
+    participant "WalletRepository\n: IWalletRepository" as WalletRepo <<Driven Adapter>>
+    participant "BetterDbContext\n(EF Core)" as Db <<ORM Persistence>>
+    database "PostgreSQL 17" as Pg
+end box
+
+== Faza 1: Kalkulacja propozycji Cash-out w czasie rzeczywistym (PU-10 / PU-11 Krok 1) ==
+
+Player -> SPA : Otwiera zakładkę „Moje Zakłady – Otwarte”
+activate SPA
+
+SPA -> Api : GET /api/slips/{betSlipId}/cashout-offer (Bearer JWT)
+activate Api
+
+Api -> CashOutSvc : CalculateCashOutOfferAsync(betSlipId, ct)
+activate CashOutSvc
+
+CashOutSvc -> SlipRepo : GetByIdAsync(betSlipId, ct)
+activate SlipRepo
+SlipRepo -> Db : BetSlips.Include(Items).FirstOrDefaultAsync(betSlipId)
+activate Db
+Db -> Pg : SELECT * FROM bet_slips JOIN bet_slip_items ...
+Pg --> Db : Rekord kuponu (Status = Open, NetStake, Items)
+Db --> SlipRepo : slip : BetSlip
+deactivate Db
+SlipRepo --> CashOutSvc : slip : BetSlip
+deactivate SlipRepo
+
+loop dla każdego nierozstrzygniętego item w slip.Items (item.Status == Pending)
+    CashOutSvc -> EventRepo : GetByIdAsync(item.SportEventId, ct)
+    activate EventRepo
+    EventRepo -> Db : SportEvents.Include(Markets).ThenInclude(Selections)
+    activate Db
+    Db -> Pg : SELECT * FROM sport_events, markets, selections ...
+    Pg --> Db : Aktualny stan wydarzenia Live i kursów
+    Db --> EventRepo : sportEvent : SportEvent
+    deactivate Db
+    EventRepo --> CashOutSvc : sportEvent (Market.IsSuspended, Selection.Odds)
+    deactivate EventRepo
+
+    note right of CashOutSvc
+      Sprawdzenie dostępności dla każdej selekcji:
+      1) brak statusu SelectionStatus.Lost
+      2) market.IsSuspended == false
+      3) wyliczenie iloczynu stosunku kursów:
+         oddsRatio *= item.LockedOdds / selection.Odds
+    end note
+end
+
+CashOutSvc -> CashOutSvc : Wyliczenie kwoty w typie decimal:\nproposedAmount = Round(NetStake * oddsRatio * 0.90m, 2)
+CashOutSvc --> Api : CashOutOffer(IsAvailable = true, CashOutAmount, MarginMultiplier = 0.90m)
+deactivate CashOutSvc
+
+Api --> SPA : 200 OK { isAvailable: true, cashOutAmount }
+deactivate Api
+
+SPA --> Player : Wyświetla aktywny przycisk „Wypłać (Cash-out): {cashOutAmount} PLN”
+deactivate SPA
+
+== Faza 2: Zatwierdzenie i atomowa egzekucja Cash-out (PU-11 Kroki 2–6 oraz Scenariusz 3a) ==
+
+Player -> SPA : Kliknięcie „Wypłać (Cash-out)”
+activate SPA
+
+SPA -> Api : POST /api/slips/{betSlipId}/cashout\n{ expectedAmount } (Bearer JWT)
+activate Api
+
+Api -> Db : ExecuteInTransactionAsync(IsolationLevel.RepeatableRead)
+activate Db
+Db -> Pg : BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ
+Pg --> Db : OK
+
+Api -> CashOutSvc : ExecuteCashOutAsync(userId, betSlipId, expectedAmount, ct)
+activate CashOutSvc
+
+CashOutSvc -> SlipRepo : GetByIdAsync(betSlipId, ct)
+activate SlipRepo
+SlipRepo -> Db : BetSlips.Include(Items).FirstOrDefaultAsync(betSlipId)
+Db -> Pg : SELECT * FROM bet_slips JOIN bet_slip_items ...
+Pg --> Db : slip : BetSlip (Status = Open)
+Db --> SlipRepo : slip : BetSlip
+SlipRepo --> CashOutSvc : slip : BetSlip
+deactivate SlipRepo
+
+CashOutSvc -> CashOutSvc : Weryfikacja właściciela (slip.UserId == userId),\nstatusu (Status == Open) oraz braku selekcji Lost
+
+loop ponowna weryfikacja Live dla każdej selekcji Pending na kuponie
+    CashOutSvc -> EventRepo : GetByIdAsync(item.SportEventId, ct)
+    activate EventRepo
+    EventRepo -> Db : SportEvents.Include(Markets).ThenInclude(Selections)
+    Db -> Pg : SELECT * FROM sport_events, markets, selections ...
+    Pg --> Db : Aktualny stan rynku i kursu Live
+    Db --> EventRepo : sportEvent : SportEvent
+    EventRepo --> CashOutSvc : sportEvent (weryfikacja Market.IsSuspended!)
+    deactivate EventRepo
+end
+
+alt [Scenariusz alternatywny 3a: Krytyczne zdarzenie na boisku -> Market.IsSuspended == true (lub selekcja Lost)]
+    CashOutSvc -> CashOutSvc : EvaluateOfferAsync() zwraca IsAvailable = false\n("Market '...' is currently suspended (Suspended Market).")
+    CashOutSvc --> Api : throw DomainException("Market is currently suspended (Suspended Market).")
+
+    Api --> Db : Przerwanie operacji wewnątrz ExecuteInTransactionAsync (wyjątek)
+    Db -> Pg : ROLLBACK TRANSACTION
+    Pg --> Db : Transakcja wycofana (stan salda i kuponu nienaruszony)
+
+    Api --> SPA : 400 Bad Request { error: "Market is currently suspended (Suspended Market)." }
+    SPA --> Player : Blokada Cash-out (ikona kłódki Suspended Market),\nkomunikat o wstrzymaniu rynku
+
+else [Zmiana kursu Live w ułamku sekundy -> expectedAmount != offer.CashOutAmount]
+    CashOutSvc --> Api : throw DomainException("Cash-out offer changed from X to Y.")
+
+    Api --> Db : Przerwanie operacji wewnątrz ExecuteInTransactionAsync (wyjątek)
+    Db -> Pg : ROLLBACK TRANSACTION
+    Pg --> Db : Transakcja wycofana
+
+    Api --> SPA : 400 Bad Request { error: "Cash-out offer changed..." }
+    SPA --> Player : Wyświetla zaktualizowaną kwotę Cash-out do ponownej akceptacji
+
+else [Scenariusz główny: Market.IsSuspended == false oraz expectedAmount == offer.CashOutAmount]
+    CashOutSvc -> Slip : MarkAsCashedOut(offer.CashOutAmount, settledAt)
+    activate Slip
+    Slip --> CashOutSvc : Status = CashedOut, SettledPayout = offer.CashOutAmount, SettledAt = now
+    deactivate Slip
+
+    CashOutSvc -> WalletSvc : CashOutAsync(userId, slip.Id, slip.GrossStake, offer.CashOutAmount, ct)\n<<include PU-05>>
+    activate WalletSvc
+
+    WalletSvc -> WalletRepo : GetByUserIdAsync(userId, ct)
+    activate WalletRepo
+    WalletRepo -> Db : Wallets.Include(Limits).FirstOrDefaultAsync(userId)
+    Db -> Pg : SELECT * FROM wallets WHERE user_id = @userId
+    Pg --> Db : Rekord portfela (AvailableBalance, FrozenBalance, Version)
+    Db --> WalletRepo : wallet : Wallet
+    WalletRepo --> WalletSvc : wallet : Wallet
+    deactivate WalletRepo
+
+    WalletSvc -> WalletSvc : wallet.CashOut(betSlipId, GrossStake, CashOutAmount, now)\n- FrozenBalance -= GrossStake\n- AvailableBalance += CashOutAmount\n- new LedgerEntry(TransactionType.Cashout)
+
+    WalletSvc -> WalletRepo : UpdateAsync(wallet, ct)
+    activate WalletRepo
+    WalletRepo -> Db : SaveChangesAsync(ct) [Optimistic Concurrency: Version]
+    Db -> Pg : UPDATE wallets SET available_balance = ..., frozen_balance = ..., version = version + 1;\nINSERT INTO ledger_entries (type = 'Cashout', amount = ...)
+    Pg --> Db : OK
+    Db --> WalletRepo : OK
+    WalletRepo --> WalletSvc : OK
+    deactivate WalletRepo
+
+    WalletSvc --> CashOutSvc : OK
+    deactivate WalletSvc
+
+    CashOutSvc -> SlipRepo : UpdateAsync(slip, ct)
+    activate SlipRepo
+    SlipRepo -> Db : SaveChangesAsync(ct)
+    Db -> Pg : UPDATE bet_slips SET status = 'CashedOut', settled_payout = ..., settled_at = ...
+    Pg --> Db : OK
+    Db --> SlipRepo : OK
+    SlipRepo --> CashOutSvc : OK
+    deactivate SlipRepo
+
+    CashOutSvc --> Api : slip : BetSlip (Status = CashedOut)
+    deactivate CashOutSvc
+
+    Api -> Db : Zakończenie delegatu ExecuteInTransactionAsync
+    Db -> Pg : COMMIT TRANSACTION
+    Pg --> Db : Zatwierdzono atomowo (ACID)
+    deactivate Db
+
+    Api --> SPA : 200 OK { slipId, status: "CashedOut", settledPayout, availableBalance, frozenBalance }
+    deactivate Api
+
+    SPA --> Player : Aktualizuje Saldo dostępne i przenosi kupon do zakładki „Rozliczone”
+    deactivate SPA
+end
+
+@enduml
