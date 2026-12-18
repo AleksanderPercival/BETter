@@ -6,7 +6,8 @@ public sealed class EspnOptions
 
     public string BaseUrl { get; set; } = "https://site.api.espn.com/";
     public int TimeoutSeconds { get; set; } = 8;
-    public int SyncIntervalSeconds { get; set; } = 60;
+    public int SyncIntervalSeconds { get; set; } = 45;
+    public int BackgroundSyncSeconds { get; set; } = 45;
 
     /// <summary>
     /// Lista kodów lig piłkarskich w ESPN Site API v2 (np. ita.1 = Serie A).

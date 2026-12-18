@@ -5,6 +5,7 @@ using BETter.Domain.Exceptions;
 using BETter.Domain.Ports;
 using BETter.Domain.Services;
 using BETter.Infrastructure.External.Espn;
+using BETter.Infrastructure.Live;
 using BETter.Infrastructure.Persistence;
 using BETter.Wallet.Ports;
 using BETter.Wallet.Services;
@@ -17,12 +18,21 @@ public static class PrototypeEndpoints
     public static IEndpointRouteBuilder MapPrototypeEndpoints(this IEndpointRouteBuilder app)
     {
         app.MapGet("/api/events", GetEventsAsync);
+
         app.MapGet("/api/wallet", GetWalletAsync);
         app.MapPost("/api/wallet/deposit", DepositAsync);
         app.MapPost("/api/wallet/withdraw", WithdrawAsync);
+        app.MapGet("/api/wallet/ledger", GetWalletLedgerAsync);
+        app.MapGet("/api/wallet/limits", GetBettingLimitsAsync);
+        app.MapPut("/api/wallet/limits", UpdateBettingLimitsAsync);
+
         app.MapPost("/api/slips/calculate", CalculateSlipAsync);
         app.MapPost("/api/slips/place", PlaceSlipAsync);
         app.MapGet("/api/slips", GetUserSlipsAsync);
+
+        app.MapGet("/api/slips/{id:guid}/cashout", GetCashOutQuoteAsync);
+        app.MapGet("/api/slips/{id:guid}/cashout-offer", GetCashOutQuoteAsync);
+        app.MapPost("/api/slips/{id:guid}/cashout", ExecuteCashOutAsync);
 
         return app;
     }
@@ -116,6 +126,97 @@ public static class PrototypeEndpoints
                     entry.AvailableBalanceAfter,
                     entry.FrozenBalanceAfter,
                     entry.BonusBalanceAfter);
+            }, cancellationToken);
+
+            return Results.Ok(response);
+        }
+        catch (DomainException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Results.Conflict(new { error = "Concurrent wallet modification detected. Please retry." });
+        }
+    }
+
+    private static async Task<IResult> GetWalletLedgerAsync(
+        Guid? userId,
+        int? limit,
+        IPrototypeWalletProvisioner walletProvisioner,
+        IWalletService walletService,
+        CancellationToken cancellationToken)
+    {
+        var effectiveUserId = userId ?? PrototypeWalletProvisioner.DemoUserId;
+        await walletProvisioner.EnsureWalletExistsAsync(effectiveUserId, cancellationToken);
+        var entries = await walletService.GetLedgerHistoryAsync(effectiveUserId, limit ?? 50, cancellationToken);
+
+        var response = entries
+            .Select(e => new LedgerEntryResponse(
+                e.Id,
+                e.WalletId,
+                e.BetSlipId,
+                e.Type.ToString(),
+                e.Amount,
+                e.AvailableBalanceAfter,
+                e.FrozenBalanceAfter,
+                e.BonusBalanceAfter,
+                e.Description,
+                e.CreatedAt))
+            .ToList();
+
+        return Results.Ok(response);
+    }
+
+    private static async Task<IResult> GetBettingLimitsAsync(
+        Guid? userId,
+        IPrototypeWalletProvisioner walletProvisioner,
+        IWalletService walletService,
+        CancellationToken cancellationToken)
+    {
+        var effectiveUserId = userId ?? PrototypeWalletProvisioner.DemoUserId;
+        await walletProvisioner.EnsureWalletExistsAsync(effectiveUserId, cancellationToken);
+        var wallet = await walletService.GetWalletAsync(effectiveUserId, cancellationToken);
+        var limits = wallet.BettingLimits;
+
+        return Results.Ok(new BettingLimitsResponse(
+            wallet.Id,
+            limits?.DailyDepositLimit,
+            limits?.SingleDepositMaxLimit,
+            limits?.MaxSingleStakeLimit,
+            limits?.UpdatedAt ?? wallet.UpdatedAt));
+    }
+
+    private static async Task<IResult> UpdateBettingLimitsAsync(
+        UpdateBettingLimitsRequest request,
+        BetterDbContext dbContext,
+        IPrototypeWalletProvisioner walletProvisioner,
+        IWalletService walletService,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var effectiveUserId = request.UserId ?? PrototypeWalletProvisioner.DemoUserId;
+
+            var response = await dbContext.ExecuteInTransactionAsync(async ct =>
+            {
+                await walletProvisioner.EnsureWalletExistsAsync(effectiveUserId, ct);
+                await walletService.UpdateBettingLimitsAsync(
+                    effectiveUserId,
+                    request.DailyDepositLimit,
+                    request.SingleDepositMaxLimit,
+                    request.MaxSingleStakeLimit,
+                    ct);
+
+                var wallet = await walletService.GetWalletAsync(effectiveUserId, ct);
+                var limits = wallet.BettingLimits;
+
+                return new BettingLimitsResponse(
+                    wallet.Id,
+                    limits?.DailyDepositLimit,
+                    limits?.SingleDepositMaxLimit,
+                    limits?.MaxSingleStakeLimit,
+                    limits?.UpdatedAt ?? wallet.UpdatedAt);
             }, cancellationToken);
 
             return Results.Ok(response);
@@ -380,10 +481,74 @@ public static class PrototypeEndpoints
         return Results.Ok(slips);
     }
 
-    private static SportEventResponse MapSportEvent(SportEvent sportEvent)
+    private static async Task<IResult> GetCashOutQuoteAsync(
+        Guid id,
+        ICashOutCoordinator cashOutCoordinator,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var quote = await cashOutCoordinator.GetQuoteAsync(id, cancellationToken);
+
+            return Results.Ok(new CashOutQuoteResponse(
+                SlipId: quote.SlipId,
+                BetSlipId: quote.SlipId,
+                IsAvailable: quote.IsAvailable,
+                CashoutAmount: quote.CashOutAmount,
+                Amount: quote.CashOutAmount,
+                MarginMultiplier: quote.MarginMultiplier,
+                Reason: quote.Reason,
+                Message: quote.Reason));
+        }
+        catch (DomainException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private static async Task<IResult> ExecuteCashOutAsync(
+        Guid id,
+        HttpRequest httpRequest,
+        ICashOutCoordinator cashOutCoordinator,
+        ILiveBettingBroadcaster broadcaster,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var request = await OptionalJsonRequestReader.ReadOptionalAsync<ExecuteCashOutRequest>(httpRequest, cancellationToken);
+            var execution = await cashOutCoordinator.ExecuteCashOutAsync(
+                id,
+                request?.UserId,
+                request?.ExpectedAmount,
+                cancellationToken);
+
+            await broadcaster.BroadcastSlipSettledAsync(execution.Notification, cancellationToken);
+
+            return Results.Ok(new CashOutExecutedResponse(
+                SlipId: execution.SlipId,
+                Status: execution.Status,
+                SettledPayout: execution.CashOutAmount,
+                CashoutAmount: execution.CashOutAmount,
+                Amount: execution.CashOutAmount,
+                SettledAt: execution.SettledAt,
+                AvailableBalance: execution.Wallet.AvailableBalance,
+                FrozenBalance: execution.Wallet.FrozenBalance,
+                BonusBalance: execution.Wallet.BonusBalance));
+        }
+        catch (DomainException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Results.Conflict(new { error = "Concurrency conflict detected during Cash-out execution." });
+        }
+    }
+
+    internal static SportEventResponse MapSportEvent(SportEvent sportEvent)
     {
         var isLive = sportEvent.Status == EventStatus.Live;
-        var formattedStart = FormatDisplayStartTime(sportEvent);
+        var formattedStart = EventDisplayFormatter.FormatStartTime(sportEvent);
 
         var markets = sportEvent.Markets
             .Select(m => new MarketResponse(
@@ -414,31 +579,6 @@ public static class PrototypeEndpoints
             sportEvent.HomeScore,
             sportEvent.AwayScore,
             markets);
-    }
-
-    private static string FormatDisplayStartTime(SportEvent sportEvent)
-    {
-        if (sportEvent.Status == EventStatus.Live)
-        {
-            return sportEvent.HomeScore.HasValue && sportEvent.AwayScore.HasValue
-                ? $"LIVE • {sportEvent.HomeScore}:{sportEvent.AwayScore}"
-                : "LIVE";
-        }
-
-        var localStart = sportEvent.StartTime.ToLocalTime();
-        var today = DateTimeOffset.Now.Date;
-
-        if (localStart.Date == today)
-        {
-            return $"Dziś, {localStart:HH:mm}";
-        }
-
-        if (localStart.Date == today.AddDays(1))
-        {
-            return $"Jutro, {localStart:HH:mm}";
-        }
-
-        return $"{localStart:dd.MM, HH:mm}";
     }
 
     private static int GetSelectionSortOrder(string name) =>

@@ -1,0 +1,188 @@
+@startuml BETter_Seq_LiveSettlement_PU13_PU12
+title BETter - Diagram Sekwencji UML 2.0+ dla PU-13 oraz <<extend>> PU-12:\nSynchronizacja kursów Live (SignalR) i Automatyczne rozliczenie kuponów (SettlementEngine)
+
+autonumber
+skinparam shadowing false
+skinparam responseMessageBelowArrow true
+skinparam sequenceMessageAlign left
+skinparam maxMessageSize 220
+
+actor "AK-03: ESPN Site API v2 /\nSymulator Live" as Espn
+
+box "Outside - Driving Adapters (BETter.Api)" #EFF6FF
+    participant "LiveOfferBackgroundService\n: BackgroundService" as BgSvc <<Driving Adapter>>
+    participant "LiveBettingHub\n(/hubs/live : SignalR)" as Hub <<Driving Adapter>>
+end box
+
+box "Inside - Logika Domenowa i Porty (BETter.Domain & BETter.Wallet)" #F0FDF4
+    participant "SettlementEngine\n: ISettlementEngine" as SettleSvc <<Domain Service>>
+    participant "CouponCalculator\n: ICouponCalculator" as Calc <<Domain Service>>
+    participant "slip : BetSlip" as Slip <<AggregateRoot>>
+    participant "IWalletPort\n(WalletService / Adapter)" as WalletPort <<Outbound Port>>
+end box
+
+box "Outside - Driven Adapters & Persistence (BETter.Infrastructure)" #FAF5FF
+    participant "EspnOfferSynchronizer\n: IOfferSynchronizer" as Sync <<Driven Adapter>>
+    participant "EspnApiClient\n: IEspnApiClient" as EspnClient <<Driven Adapter>>
+    participant "SportEventRepository\n: ISportEventRepository" as EventRepo <<Driven Adapter>>
+    participant "BetSlipRepository\n: IBetSlipRepository" as SlipRepo <<Driven Adapter>>
+    participant "BetterDbContext\n(EF Core + Npgsql)" as Db <<ORM Persistence>>
+    database "PostgreSQL 17" as Pg
+end box
+
+box "Outside - Warstwa Prezentacji (UI)" #F8FAFC
+    participant "Frontend SPA\n(useLiveHub WebSockets)" as SPA <<UI Adapter>>
+end box
+
+== Faza 1: Cykliczna synchronizacja oferty Live i powiadomienia WebSockets (PU-13 / WF-11) ==
+
+loop Cykl PeriodicTimer co 45 s (lub wyzwolenie z Symulatora Live)
+    activate BgSvc
+    BgSvc -> Sync : SynchronizeAsync(forceRefresh: true, ct)
+    activate Sync
+
+    Sync -> EspnClient : FetchLeagueScoreboardAsync(leagueSlug, ct)
+    activate EspnClient
+    EspnClient -> Espn : GET /apis/site/v2/sports/soccer/{league}/scoreboard
+
+    alt Odpowiedź HTTP 200 OK (dane JSON z wynikami i stanem gry)
+        Espn --> EspnClient : JSON Scoreboard (status, homeScore, awayScore, odds)
+        EspnClient --> Sync : IReadOnlyList<ExternalMatchSnapshot> (kursy decimal)
+        deactivate EspnClient
+
+        Sync -> EventRepo : GetByExternalIdAsync(externalId, ct)
+        activate EventRepo
+        EventRepo -> Db : SportEvents.Include(Markets.Selections)
+        Db -> Pg : SELECT * FROM sport_events ...
+        Pg --> Db : Istniejący agregat SportEvent
+        EventRepo --> Sync : sportEvent
+        deactivate EventRepo
+
+        Sync -> Sync : UpdateScore(), ChangeStatus(),\nprzeliczenie kursów 1X2 (decimal) i flag IsSuspended
+        Sync -> EventRepo : SaveAsync(sportEvent, ct)
+        activate EventRepo
+        EventRepo -> Db : SaveChangesAsync(ct)
+        Db -> Pg : UPDATE sport_events, markets, selections
+        Pg --> Db : OK
+        EventRepo --> Sync : OK
+        deactivate EventRepo
+
+    else Scenariusz alternatywny 1a: Timeout / niedostępność API ESPN
+        Espn -[#red]-> EspnClient : HttpRequestException / TaskCanceledException
+        activate EspnClient
+        EspnClient -[#red]-> Sync : Wyjątek sieciowy
+        deactivate EspnClient
+
+        Sync -> EventRepo : GetByStatusAsync(EventStatus.Live, ct)
+        EventRepo --> Sync : Lista trwających spotkań Live
+        Sync -> Sync : SuspendAllMarkets() (blokada bezpieczeństwa Suspended Market)
+        Sync -> EventRepo : SaveAsync(liveEvent, ct)
+        EventRepo -> Db : SaveChangesAsync(ct)
+        Db -> Pg : UPDATE markets SET "IsSuspended" = TRUE
+    end
+
+    Sync --> BgSvc : OfferSyncReport (UpdatedEvents, OddsUpdates,\nSuspensionChanges, TerminalEventIdsToSettle)
+    deactivate Sync
+
+    opt Wykryto zmiany wyniku, statusu, kursów lub blokad rynków
+        BgSvc -> Hub : BroadcastEventUpdatedAsync(EventUpdated)
+        activate Hub
+        Hub ->> SPA : WebSocket Push: EventUpdated (wynik Live, status)
+        BgSvc -> Hub : BroadcastMarketSuspensionChangedAsync(MarketSuspensionChanged)
+        Hub ->> SPA : WebSocket Push: MarketSuspensionChanged (ikona kłódki VAR)
+        BgSvc -> Hub : BroadcastOddsUpdatedAsync(OddsUpdated)
+        Hub ->> SPA : WebSocket Push: OddsUpdated (flash zielony / czerwony)
+        deactivate Hub
+    end
+
+    == Faza 2: Punkt rozszerzenia <<extend>> PU-12 – Automatyczne rozliczenie kuponów (SettlementEngine) ==
+
+    opt Spotkanie zmieniło status na końcowy (Final / Postponed / Canceled)
+        loop Dla każdego terminalEventId w TerminalEventIdsToSettle
+            BgSvc -> SettleSvc : SettleSportEventAsync(terminalEventId, ct)
+            activate SettleSvc
+
+            SettleSvc -> Db : ExecuteInTransactionAsync(IsolationLevel.RepeatableRead)
+            activate Db
+            Db -> Pg : BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ
+
+            SettleSvc -> EventRepo : GetByIdAsync(terminalEventId, ct)
+            EventRepo --> SettleSvc : sportEvent (Final / Postponed / Canceled)
+
+            SettleSvc -> SettleSvc : SuspendAllMarkets() &\nResolveSelections() -> Won / Lost / Void (kurs 1.00m)
+            SettleSvc -> EventRepo : SaveAsync(sportEvent, ct)
+            EventRepo -> Pg : UPDATE markets, selections
+
+            SettleSvc -> SlipRepo : GetOpenSlipsBySportEventIdAsync(sportEventId, ct)
+            activate SlipRepo
+            SlipRepo -> Pg : SELECT * FROM bet_slips WHERE "Status" = 'Open' ...
+            Pg --> SlipRepo : Lista otwartych kuponów (openSlips)
+            SlipRepo --> SettleSvc : openSlips
+            deactivate SlipRepo
+
+            loop Dla każdego otwartego kuponu (slip w openSlips)
+                SettleSvc -> Slip : item.Settle(Won / Lost / Void)
+
+                alt Kupon Wygrany (WON) [wszystkie selekcje Won lub Void, min. 1 Won]
+                    SettleSvc -> Calc : CalculateTotalOdds(slip.Items) [EffectiveOdds = 1.00m dla Void]
+                    Calc --> SettleSvc : finalTotalOdds (decimal)
+                    SettleSvc -> Calc : CalculatePotentialPayout(netStake, finalTotalOdds)
+                    Calc --> SettleSvc : finalPayout (decimal)
+
+                    SettleSvc -> Slip : MarkAsWon(finalTotalOdds, finalPayout, settledAt)
+                    SettleSvc -> WalletPort : SettleWinAsync(userId, slipId, grossStake, finalPayout, ct)
+                    activate WalletPort
+                    WalletPort -> Pg : UPDATE wallets ("FrozenBalance" -= stake, "AvailableBalance" += payout, "Version"++)\nINSERT INTO ledger_entries ("Type" = 'Payout')
+                    Pg --> WalletPort : OK
+                    WalletPort --> SettleSvc : OK
+                    deactivate WalletPort
+
+                else Kupon Przegrany (LOST) [co najmniej jedna selekcja ma status Lost]
+                    SettleSvc -> Slip : MarkAsLost(settledAt)
+                    SettleSvc -> WalletPort : SettleLossAsync(userId, slipId, grossStake, ct)
+                    activate WalletPort
+                    WalletPort -> Pg : UPDATE wallets ("FrozenBalance" -= stake, "Version"++)\nINSERT INTO ledger_entries ("Type" = 'SettleLoss')
+                    Pg --> WalletPort : OK
+                    WalletPort --> SettleSvc : OK
+                    deactivate WalletPort
+
+                else Całkowity Zwrot (VOID) [wszystkie selekcje na kuponie mają status Void]
+                    SettleSvc -> Slip : MarkAsVoid(settledAt) [TotalOdds = 1.00m, SettledPayout = GrossStake]
+                    SettleSvc -> WalletPort : RefundVoidAsync(userId, slipId, grossStake, ct)
+                    activate WalletPort
+                    WalletPort -> Pg : UPDATE wallets ("FrozenBalance" -= stake, "AvailableBalance" += stake, "Version"++)\nINSERT INTO ledger_entries ("Type" = 'RefundVoid')
+                    Pg --> WalletPort : OK
+                    WalletPort --> SettleSvc : OK
+                    deactivate WalletPort
+
+                else Scenariusz alternatywny 4a: Kupon AKO w toku [pozostały mecze Pending i brak statusu Lost]
+                    note right of Slip
+                      Kupon pozostaje w statusie OPEN,
+                      a stawka nadal zamrożona na FrozenBalance.
+                    end note
+                end
+
+                SettleSvc -> SlipRepo : UpdateAsync(slip, ct)
+                SlipRepo -> Pg : UPDATE bet_slips, bet_slip_items
+            end
+
+            Db -> Pg : COMMIT TRANSACTION
+            Pg --> Db : OK
+            deactivate Db
+
+            SettleSvc --> BgSvc : SettlementExecutionResult (SettledSlips)
+            deactivate SettleSvc
+
+            loop Dla każdego rozliczonego kuponu w SettledSlips
+                BgSvc -> Hub : BroadcastSlipSettledAsync(SlipSettled)
+                activate Hub
+                Hub ->> SPA : WebSocket Push: SlipSettled (slipId, status, settledPayout)
+                deactivate Hub
+                SPA -> SPA : Odświeżenie salda Portfela i widoku „Moje Zakłady”
+            end
+        end
+    end
+    deactivate BgSvc
+end
+
+@enduml

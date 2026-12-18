@@ -1,8 +1,10 @@
+using BETter.Api.Background;
 using BETter.Api.Endpoints;
+using BETter.Api.Hubs;
 using BETter.Domain.Ports;
 using BETter.Domain.Services;
 using BETter.Infrastructure;
-using BETter.Infrastructure.External.Espn;
+using BETter.Infrastructure.Live;
 using BETter.Infrastructure.Persistence;
 using BETter.Wallet.Services;
 using Microsoft.EntityFrameworkCore;
@@ -16,8 +18,11 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<IWalletService, WalletService>();
 builder.Services.AddScoped<IWalletPort>(sp => sp.GetRequiredService<IWalletService>());
 
-// Outside (Infrastructure): PostgreSQL (BetterDbContext), Repositories, Payment Gateway adapter & ESPN HttpClient
+// Outside (SignalR + Live Background Service + Infrastructure)
+builder.Services.AddSignalR();
+builder.Services.AddSingleton<ILiveBettingBroadcaster, SignalRLiveBettingBroadcaster>();
 builder.Services.AddBetterInfrastructure(builder.Configuration);
+builder.Services.AddHostedService<LiveOfferBackgroundService>();
 
 builder.Services.AddCors(options =>
 {
@@ -59,28 +64,6 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
-// Nieblokujące wstępne dociągnięcie oferty z ESPN API w tle po otwarciu portu HTTP
-app.Lifetime.ApplicationStarted.Register(() =>
-{
-    _ = Task.Run(async () =>
-    {
-        try
-        {
-            using var scope = app.Services.CreateScope();
-            var offerSynchronizer = scope.ServiceProvider.GetRequiredService<IOfferSynchronizer>();
-            await offerSynchronizer.EnsureOfferReadyAsync(cancellationToken: app.Lifetime.ApplicationStopping);
-        }
-        catch (OperationCanceledException)
-        {
-            // Normalne zatrzymanie aplikacji
-        }
-        catch (Exception ex)
-        {
-            app.Logger.LogWarning(ex, "Background ESPN offer warm-up failed.");
-        }
-    });
-});
-
 app.UseCors("FrontendDev");
 
 app.MapGet("/api/health", () => Results.Ok(new
@@ -90,6 +73,8 @@ app.MapGet("/api/health", () => Results.Ok(new
     timestampUtc = DateTimeOffset.UtcNow
 }));
 
+app.MapHub<LiveBettingHub>(LiveBettingHub.HubPath);
 app.MapPrototypeEndpoints();
+app.MapSimulatorEndpoints();
 
 app.Run();
