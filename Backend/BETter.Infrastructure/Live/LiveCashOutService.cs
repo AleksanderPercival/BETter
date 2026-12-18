@@ -1,9 +1,8 @@
-using BETter.Domain.Entities;
-using BETter.Domain.Enums;
 using BETter.Domain.Exceptions;
 using BETter.Domain.Ports;
+using BETter.Domain.Services;
 using BETter.Infrastructure.Persistence;
-using BETter.Infrastructure.Repositories;
+using BETter.Wallet.Services;
 
 namespace BETter.Infrastructure.Live;
 
@@ -19,7 +18,7 @@ public sealed record CashOutExecutionResult(
     string Status,
     decimal CashOutAmount,
     DateTimeOffset SettledAt,
-    WalletSnapshot Wallet,
+    BETter.Wallet.Entities.Wallet Wallet,
     SlipSettledNotification Notification);
 
 public interface ICashOutCoordinator
@@ -35,44 +34,40 @@ public interface ICashOutCoordinator
 
 /// <summary>
 /// Koordynator wyceny i transakcyjnego wykonania wcześniejszego zamknięcia kuponu (Cash-out - PU-11 / WF-08).
+/// Deleguje logikę biznesową do domenowego <see cref="ICashOutService"/> (BETter.Domain)
+/// oraz odczytuje zaktualizowane salda z <see cref="IWalletService"/> (BETter.Wallet).
 /// </summary>
 public class LiveCashOutService : ICashOutCoordinator
 {
-    public const decimal DefaultOperatorMarginMultiplier = 0.90m;
-
     private readonly BetterDbContext _dbContext;
+    private readonly ICashOutService _domainCashOutService;
     private readonly IBetSlipRepository _betSlipRepository;
-    private readonly ISportEventRepository _sportEventRepository;
-    private readonly IWalletPort _walletPort;
-    private readonly WalletRepository _walletRepository;
+    private readonly IWalletService _walletService;
 
     public LiveCashOutService(
         BetterDbContext dbContext,
+        ICashOutService domainCashOutService,
         IBetSlipRepository betSlipRepository,
-        ISportEventRepository sportEventRepository,
-        IWalletPort walletPort,
-        WalletRepository walletRepository)
+        IWalletService walletService)
     {
         _dbContext = dbContext;
+        _domainCashOutService = domainCashOutService;
         _betSlipRepository = betSlipRepository;
-        _sportEventRepository = sportEventRepository;
-        _walletPort = walletPort;
-        _walletRepository = walletRepository;
+        _walletService = walletService;
     }
 
     public async Task<CashOutQuoteResult> GetQuoteAsync(
         Guid slipId,
         CancellationToken cancellationToken = default)
     {
-        if (slipId == Guid.Empty)
-        {
-            throw new DomainException("SlipId cannot be empty.");
-        }
+        var offer = await _domainCashOutService.CalculateCashOutOfferAsync(slipId, cancellationToken);
 
-        var slip = await _betSlipRepository.GetByIdAsync(slipId, cancellationToken)
-            ?? throw new DomainException($"BetSlip '{slipId}' was not found.");
-
-        return await EvaluateQuoteInternalAsync(slip, cancellationToken);
+        return new CashOutQuoteResult(
+            SlipId: offer.BetSlipId,
+            IsAvailable: offer.IsAvailable,
+            CashOutAmount: offer.CashOutAmount,
+            MarginMultiplier: offer.MarginMultiplier,
+            Reason: offer.UnavailableReason);
     }
 
     public async Task<CashOutExecutionResult> ExecuteCashOutAsync(
@@ -95,175 +90,50 @@ public class LiveCashOutService : ICashOutCoordinator
                 ? userId.Value
                 : slip.UserId;
 
-            if (slip.UserId != effectiveUserId)
-            {
-                throw new DomainException("BetSlip does not belong to the specified user.");
-            }
-
-            // PU-11 / 3 & 3a: Weryfikacja w transakcji ACID czy żaden rynek nie przeszedł w stan Suspended Market
-            var quote = await EvaluateQuoteInternalAsync(slip, ct);
-            if (!quote.IsAvailable)
-            {
-                throw new DomainException(quote.Reason ?? "Cash-out is currently unavailable for this bet slip.");
-            }
-
+            decimal targetExpectedAmount;
             if (expectedAmount.HasValue)
             {
-                var roundedExpected = Math.Round(expectedAmount.Value, 2, MidpointRounding.AwayFromZero);
-                if (roundedExpected != quote.CashOutAmount)
+                targetExpectedAmount = expectedAmount.Value;
+            }
+            else
+            {
+                var currentOffer = await _domainCashOutService.CalculateCashOutOfferAsync(slipId, ct);
+                if (!currentOffer.IsAvailable)
                 {
                     throw new DomainException(
-                        $"Cash-out offer changed from {roundedExpected:F2} PLN to {quote.CashOutAmount:F2} PLN.");
+                        currentOffer.UnavailableReason ?? "Cash-out is currently unavailable for this bet slip.");
                 }
+
+                targetExpectedAmount = currentOffer.CashOutAmount;
             }
 
-            var settledAt = DateTimeOffset.UtcNow;
-            slip.MarkAsCashedOut(quote.CashOutAmount, settledAt);
-
-            // PU-11 / 5: Zdjęcie pierwotnej stawki z FrozenBalance, zasilenie AvailableBalance kwotą Cash-out + wpis w Ledgerze
-            await _walletPort.CashOutAsync(
-                slip.UserId,
-                slip.Id,
-                slip.GrossStake,
-                quote.CashOutAmount,
+            var updatedSlip = await _domainCashOutService.ExecuteCashOutAsync(
+                effectiveUserId,
+                slipId,
+                targetExpectedAmount,
                 ct);
 
-            await _betSlipRepository.UpdateAsync(slip, ct);
-
-            var walletSnapshot = await _walletRepository.GetSnapshotAsync(slip.UserId, ct);
+            var wallet = await _walletService.GetWalletAsync(updatedSlip.UserId, ct);
+            var cashOutAmount = updatedSlip.SettledPayout ?? targetExpectedAmount;
+            var settledAt = updatedSlip.SettledAt ?? DateTimeOffset.UtcNow;
 
             var notification = new SlipSettledNotification(
-                SlipId: slip.Id,
-                Id: slip.Id,
-                UserId: slip.UserId,
-                Status: slip.Status.ToString(),
-                GrossStake: slip.GrossStake,
-                SettledPayout: quote.CashOutAmount,
-                Payout: quote.CashOutAmount,
+                SlipId: updatedSlip.Id,
+                Id: updatedSlip.Id,
+                UserId: updatedSlip.UserId,
+                Status: updatedSlip.Status.ToString(),
+                GrossStake: updatedSlip.GrossStake,
+                SettledPayout: cashOutAmount,
+                Payout: cashOutAmount,
                 SettledAtUtc: settledAt);
 
             return new CashOutExecutionResult(
-                slip.Id,
-                slip.Status.ToString(),
-                quote.CashOutAmount,
+                updatedSlip.Id,
+                updatedSlip.Status.ToString(),
+                cashOutAmount,
                 settledAt,
-                walletSnapshot,
+                wallet,
                 notification);
         }, cancellationToken);
-    }
-
-    private async Task<CashOutQuoteResult> EvaluateQuoteInternalAsync(
-        BetSlip slip,
-        CancellationToken cancellationToken)
-    {
-        if (slip.Status != SlipStatus.Open)
-        {
-            return new CashOutQuoteResult(
-                slip.Id,
-                IsAvailable: false,
-                CashOutAmount: 0.00m,
-                DefaultOperatorMarginMultiplier,
-                Reason: $"Cash-out unavailable: slip is already in status '{slip.Status}'.");
-        }
-
-        if (slip.Items.Count == 0)
-        {
-            return new CashOutQuoteResult(
-                slip.Id,
-                IsAvailable: false,
-                CashOutAmount: 0.00m,
-                DefaultOperatorMarginMultiplier,
-                Reason: "Cash-out unavailable: slip has no selections.");
-        }
-
-        if (slip.Items.Any(i => i.Status == SelectionStatus.Lost))
-        {
-            return new CashOutQuoteResult(
-                slip.Id,
-                IsAvailable: false,
-                CashOutAmount: 0.00m,
-                DefaultOperatorMarginMultiplier,
-                Reason: "Cash-out unavailable: at least one selection on the slip has already lost.");
-        }
-
-        decimal progressionMultiplier = 1.00m;
-
-        foreach (var item in slip.Items)
-        {
-            if (item.Status == SelectionStatus.Won)
-            {
-                progressionMultiplier *= item.LockedOdds;
-                continue;
-            }
-
-            if (item.Status == SelectionStatus.Void)
-            {
-                progressionMultiplier *= 1.00m;
-                continue;
-            }
-
-            var sportEvent = await _sportEventRepository.GetByIdAsync(item.SportEventId, cancellationToken);
-            if (sportEvent is null)
-            {
-                return new CashOutQuoteResult(
-                    slip.Id,
-                    IsAvailable: false,
-                    CashOutAmount: 0.00m,
-                    DefaultOperatorMarginMultiplier,
-                    Reason: $"Event '{item.EventName}' was not found.");
-            }
-
-            if (sportEvent.Status is not (EventStatus.Prematch or EventStatus.Live))
-            {
-                return new CashOutQuoteResult(
-                    slip.Id,
-                    IsAvailable: false,
-                    CashOutAmount: 0.00m,
-                    DefaultOperatorMarginMultiplier,
-                    Reason: $"Event '{sportEvent.DisplayName}' is no longer active ({sportEvent.Status}).");
-            }
-
-            var market = sportEvent.Markets.FirstOrDefault(m => m.Id == item.MarketId);
-            if (market is null || market.IsSuspended)
-            {
-                return new CashOutQuoteResult(
-                    slip.Id,
-                    IsAvailable: false,
-                    CashOutAmount: 0.00m,
-                    DefaultOperatorMarginMultiplier,
-                    Reason: $"Market '{item.MarketName}' for '{sportEvent.DisplayName}' is currently suspended (Suspended Market).");
-            }
-
-            var selection = market.Selections.FirstOrDefault(s => s.Id == item.SelectionId);
-            if (selection is null || selection.Status != SelectionStatus.Pending || selection.Odds <= 0m)
-            {
-                return new CashOutQuoteResult(
-                    slip.Id,
-                    IsAvailable: false,
-                    CashOutAmount: 0.00m,
-                    DefaultOperatorMarginMultiplier,
-                    Reason: $"Selection '{item.SelectionName}' is currently unavailable for Cash-out.");
-            }
-
-            // Stosunek kursu zawartego (LockedOdds) do aktualnego kursu Live (PU-11 Krok 1)
-            progressionMultiplier *= (item.LockedOdds / selection.Odds);
-        }
-
-        var effectiveNetStake = slip.NetStake > 0m
-            ? slip.NetStake
-            : Math.Round(slip.GrossStake * slip.TaxMultiplier, 2, MidpointRounding.AwayFromZero);
-
-        var rawCashOut = effectiveNetStake * progressionMultiplier * DefaultOperatorMarginMultiplier;
-        var maxCap = slip.PotentialPayout > 0m
-            ? Math.Round(slip.PotentialPayout * 0.98m, 2, MidpointRounding.AwayFromZero)
-            : rawCashOut;
-
-        var finalOffer = Math.Round(Math.Clamp(rawCashOut, 0.01m, Math.Max(0.01m, maxCap)), 2, MidpointRounding.AwayFromZero);
-
-        return new CashOutQuoteResult(
-            slip.Id,
-            IsAvailable: true,
-            CashOutAmount: finalOffer,
-            DefaultOperatorMarginMultiplier);
     }
 }

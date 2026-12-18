@@ -55,7 +55,7 @@ public sealed class LiveOfferBackgroundService : BackgroundService
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
             var offerSynchronizer = scope.ServiceProvider.GetRequiredService<IOfferSynchronizer>();
-            var settlementEngine = scope.ServiceProvider.GetRequiredService<ISettlementEngine>();
+            var settlementEngine = scope.ServiceProvider.GetRequiredService<ILiveSettlementCoordinator>();
 
             var syncReport = await offerSynchronizer.SynchronizeAsync(forceRefresh, stoppingToken);
 

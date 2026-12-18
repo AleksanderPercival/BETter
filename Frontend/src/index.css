@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 @theme {
-  --color-abyss: #040014;
-  --color-card: #0D0626;
-  --color-surface: #07021A;
+  --color-abyss: #09051A;
+  --color-card: #120A2E;
+  --color-surface: #0D0722;
   --color-royal: #450369;
   --color-royal-hover: #580685;
   --color-royal-border: #A855F7;
@@ -13,6 +13,6 @@
 }
 
 body {
-  background-color: #040014;
+  background-color: #09051A;
   color: #ffffff;
 }

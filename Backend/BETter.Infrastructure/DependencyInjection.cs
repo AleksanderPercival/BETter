@@ -1,9 +1,11 @@
 using BETter.Domain.Ports;
+using BETter.Domain.Services;
 using BETter.Infrastructure.Adapters;
 using BETter.Infrastructure.External.Espn;
 using BETter.Infrastructure.Live;
 using BETter.Infrastructure.Persistence;
 using BETter.Infrastructure.Repositories;
+using BETter.Wallet.Ports;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -39,10 +41,14 @@ public static class DependencyInjection
 
         services.AddScoped<ISportEventRepository, SportEventRepository>();
         services.AddScoped<IBetSlipRepository, BetSlipRepository>();
-        services.AddScoped<WalletRepository>();
-        services.AddScoped<IWalletPort, WalletPortAdapter>();
+        services.AddScoped<IWalletRepository, WalletRepository>();
+        services.AddScoped<IPaymentGatewayPort, SimulatedPaymentGatewayAdapter>();
+        services.AddScoped<IPrototypeWalletProvisioner, PrototypeWalletProvisioner>();
 
-        services.AddScoped<ISettlementEngine, LiveSettlementEngine>();
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddScoped<ISettlementEngine, SettlementEngine>();
+        services.AddScoped<ICashOutService, CashOutService>();
+        services.AddScoped<ILiveSettlementCoordinator, LiveSettlementEngine>();
         services.AddScoped<ICashOutCoordinator, LiveCashOutService>();
         services.TryAddSingleton<ILiveBettingBroadcaster, NullLiveBettingBroadcaster>();
 

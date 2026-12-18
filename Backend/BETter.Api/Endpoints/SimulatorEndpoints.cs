@@ -29,7 +29,7 @@ public static class SimulatorEndpoints
             Guid id,
             HttpRequest httpRequest,
             ISportEventRepository sportEventRepository,
-            ISettlementEngine settlementEngine,
+            ILiveSettlementCoordinator settlementEngine,
             ILiveBettingBroadcaster broadcaster,
             CancellationToken ct) =>
             SimulateFinishCoreAsync(id, forceCancelVoid: false, httpRequest, sportEventRepository, settlementEngine, broadcaster, ct));
@@ -38,7 +38,7 @@ public static class SimulatorEndpoints
             Guid id,
             HttpRequest httpRequest,
             ISportEventRepository sportEventRepository,
-            ISettlementEngine settlementEngine,
+            ILiveSettlementCoordinator settlementEngine,
             ILiveBettingBroadcaster broadcaster,
             CancellationToken ct) =>
             SimulateFinishCoreAsync(id, forceCancelVoid: true, httpRequest, sportEventRepository, settlementEngine, broadcaster, ct));
@@ -215,7 +215,7 @@ public static class SimulatorEndpoints
         Guid id,
         HttpRequest httpRequest,
         ISportEventRepository sportEventRepository,
-        ISettlementEngine settlementEngine,
+        ILiveSettlementCoordinator settlementEngine,
         ILiveBettingBroadcaster broadcaster,
         CancellationToken cancellationToken) =>
         SimulateFinishCoreAsync(
@@ -232,7 +232,7 @@ public static class SimulatorEndpoints
         bool forceCancelVoid,
         HttpRequest httpRequest,
         ISportEventRepository sportEventRepository,
-        ISettlementEngine settlementEngine,
+        ILiveSettlementCoordinator settlementEngine,
         ILiveBettingBroadcaster broadcaster,
         CancellationToken cancellationToken)
     {
