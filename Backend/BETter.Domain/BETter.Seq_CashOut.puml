@@ -5,7 +5,14 @@ autonumber
 skinparam shadowing false
 skinparam responseMessageBelowArrow true
 skinparam sequenceMessageAlign left
-skinparam maxMessageSize 220
+skinparam maxMessageSize 320
+skinparam sequenceArrowThickness 1
+skinparam roundcorner 4
+skinparam padding 1
+skinparam BoxPadding 6
+skinparam SequenceBoxBorderColor #94A3B8
+skinparam dpi 96
+skinparam FontSize 11
 
 actor "AK-02: Gracz" as Player
 
